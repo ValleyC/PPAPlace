@@ -1,0 +1,45 @@
+# PPAPlace default configuration.
+
+# Model architecture
+model:
+  node_feat_dim: 8
+  grid_channels: 5
+  hidden_dim: 128
+  n_heads: 4
+  n_gat_layers: 4
+  embed_dim: 256
+  dropout: 0.1
+
+# Training
+training:
+  epochs: 200
+  learning_rate: 5.0e-4
+  weight_decay: 1.0e-5
+  batch_size: 64
+  lambda_rank: 0.1
+  scheduler: cosine
+
+# Data generation
+data:
+  n_configs: 1000
+  n_target: 500
+  master_seed: 42
+  grid_size: 64
+
+# PPAPlace-CoOpt (Algorithm 1)
+coopt:
+  warmup_iters: 200
+  total_iters: 1000
+  lambda_target: 0.01
+  eval_every: 10
+
+# PPAPlace-Refine (Algorithm 2)
+refine:
+  steps: 30
+  learning_rate: 0.001
+
+# Legalization
+legalize:
+  time_limit: 30.0
+  window_fraction: 0.5
+  num_workers: 8
