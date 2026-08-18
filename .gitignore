@@ -1,0 +1,37 @@
+# Python bytecode and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments and package outputs
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Generated placements, labels, checkpoints, and reports
+data/
+datasets/
+checkpoints/
+results/
+runs/
+logs/
+artifacts/
+*.pt
+*.pth
+
+# Local environment and editor files
+.env
+.env.*
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Reproduction run evidence belongs with the run, not the source tree
+docs/operator_*
+docs/REPRODUCTION_RUN_*.md
+docs/*_certificate_*.json

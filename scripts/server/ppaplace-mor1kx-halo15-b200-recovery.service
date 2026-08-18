@@ -1,0 +1,23 @@
+[Unit]
+Description=PPAPlace boot-resumable MOR1KX clean halo-15 boundary-200 recovery
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=%h/Code/PPAPlace/scripts/server/run-mor1kx-halo15-b200-recovery
+
+[Service]
+Type=oneshot
+Environment=MOR1KX_RECOVERY_MIN_AVAILABLE_KB=33554432
+ExecStart=/usr/bin/bash %h/Code/PPAPlace/scripts/server/run-mor1kx-halo15-b200-recovery %h/experiments/ppaplace/reproduction
+Restart=on-abnormal
+RestartSec=60
+Nice=19
+CPUWeight=5
+IOWeight=5
+MemoryHigh=3G
+MemoryMax=5G
+TimeoutStartSec=infinity
+StandardOutput=append:%h/experiments/ppaplace/reproduction/label_fidelity/mor1kx_halo15_b200_recovery.log
+StandardError=inherit
+
+[Install]
+WantedBy=default.target

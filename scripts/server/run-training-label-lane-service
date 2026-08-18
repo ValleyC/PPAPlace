@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=${PPAPLACE_ROOT:-$HOME/Code/PPAPlace}
+output_root=${1:-$HOME/experiments/ppaplace/reproduction/training_data}
+lane=${2:-}
+poll_seconds=${POLL_SECONDS:-60}
+nice_level=0
+minimum_available_mib=${PPAPLACE_LANE_MIN_AVAILABLE_MIB:-0}
+memory_reserve_mib=${PPAPLACE_MEMORY_RESERVE_MIB:-8192}
+lane_group=
+
+case "$lane" in
+    bp_fe)
+        supervisor_id=training_labels
+        max_parallel=8
+        training_circuits=bp_fe
+        circuits=(bp_fe)
+        lane_group=frontend
+        ;;
+    bp_be12)
+        supervisor_id=training_labels_bp_be12
+        max_parallel=4
+        training_circuits=bp_be12
+        circuits=(bp_be12)
+        lane_group=frontend
+        ;;
+    or1200)
+        supervisor_id=training_labels_or1200
+        max_parallel=2
+        training_circuits=or1200
+        circuits=(or1200)
+        lane_group=frontend
+        ;;
+    ethernet)
+        supervisor_id=training_labels_ethernet
+        max_parallel=2
+        training_circuits=ethernet
+        circuits=(ethernet)
+        lane_group=frontend
+        ;;
+    dft68)
+        supervisor_id=training_labels_dft68
+        max_parallel=1
+        training_circuits=dft68
+        circuits=(dft68)
+        lane_group=frontend
+        ;;
+    mor1kx)
+        supervisor_id=training_labels_mor1kx
+        max_parallel=4
+        training_circuits=mor1kx
+        circuits=(mor1kx)
+        lane_group=compute
+        ;;
+    swerv_wrapper43)
+        supervisor_id=training_labels_swerv_wrapper43
+        max_parallel=2
+        training_circuits=swerv_wrapper43
+        circuits=(swerv_wrapper43)
+        lane_group=memory
+        ;;
+    vga_lcd)
+        supervisor_id=training_labels_vga_lcd
+        max_parallel=2
+        training_circuits=vga_lcd
+        circuits=(vga_lcd)
+        lane_group=memory
+        ;;
+    bp_multi)
+        supervisor_id=training_labels_bp_multi
+        max_parallel=1
+        training_circuits=bp_multi
+        circuits=(bp_multi)
+        nice_level=${PPAPLACE_LANE_NICE:-10}
+        minimum_available_mib=${PPAPLACE_LANE_MIN_AVAILABLE_MIB:-24576}
+        memory_reserve_mib=${PPAPLACE_MEMORY_RESERVE_MIB:-16384}
+        lane_group=frontend
+        ;;
+    large)
+        supervisor_id=training_labels_large
+        max_parallel=1
+        training_circuits=isa_npu
+        circuits=(isa_npu)
+        memory_reserve_mib=${PPAPLACE_MEMORY_RESERVE_MIB:-16384}
+        lane_group=compute
+        ;;
+    *)
+        echo "Unsupported training-label lane: $lane" >&2
+        exit 2
+        ;;
+esac
+
+if ! [[ "$poll_seconds" =~ ^[1-9][0-9]*$ ]]; then
+    echo "POLL_SECONDS must be a positive integer." >&2
+    exit 2
+fi
+if ! [[ "$nice_level" =~ ^([0-9]|1[0-9])$ ]]; then
+    echo "PPAPLACE_LANE_NICE must be an integer from 0 through 19." >&2
+    exit 2
+fi
+if ! [[ "$minimum_available_mib" =~ ^[0-9]+$ ]] ||
+   ! [[ "$memory_reserve_mib" =~ ^[0-9]+$ ]]; then
+    echo "Lane memory thresholds must be nonnegative integers." >&2
+    exit 2
+fi
+
+state_dir="$output_root/.state"
+pid_file="$state_dir/$supervisor_id.pid"
+group_lane_lock_file="$state_dir/training_labels.group_${lane_group}.lock"
+mkdir -p "$state_dir"
+
+circuit_complete() {
+    local circuit=$1
+    local selected_manifest="$output_root/$circuit/selected_manifest.json"
+    [[ -f "$state_dir/$circuit.labels_done" ]] &&
+        [[ -f "$selected_manifest" ]] &&
+        python3 - "$selected_manifest" "$output_root/$circuit" <<'PY'
+import glob
+import json
+import os
+import sys
+
+manifest_path, circuit_dir = sys.argv[1:]
+with open(manifest_path, encoding="utf-8") as stream:
+    manifest = json.load(stream)
+complete = (
+    manifest.get("status") == "sealed"
+    and manifest.get("selection_sealed") is True
+    and manifest.get("selected_count") == 500
+    and len(manifest.get("samples", [])) == 500
+    and len(glob.glob(os.path.join(
+        circuit_dir, "cfg_*_final.def"))) == 500
+    and len(glob.glob(os.path.join(
+        circuit_dir, "grt_jsons", "cfg_*_final_grt.json"))) == 500
+)
+raise SystemExit(0 if complete else 1)
+PY
+}
+
+lane_complete() {
+    local circuit
+    for circuit in "${circuits[@]}"; do
+        circuit_complete "$circuit" || return 1
+    done
+}
+
+supervisor_running() {
+    [[ -s "$pid_file" ]] || return 1
+    local pid
+    pid=$(<"$pid_file")
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    [[ -r "/proc/$pid/cmdline" ]] || return 1
+    tr '\0' ' ' <"/proc/$pid/cmdline" |
+        grep -q '/scripts/server/run-training-labels '
+}
+
+while supervisor_running; do
+    if lane_complete; then
+        exit 0
+    fi
+    sleep "$poll_seconds"
+done
+
+if lane_complete; then
+    exit 0
+fi
+
+# Each independently resource-modeled group shares this descriptor for the
+# complete lifetime of one circuit lane. This permits three bounded groups to
+# make progress concurrently while preventing two lanes in the same modeled
+# memory/CPU partition from admitting work at once.
+exec 8>"$group_lane_lock_file"
+while ! flock -n 8; do
+    echo "Waiting for grouped training-label lane lock: lane=$lane group=$lane_group"
+    sleep "$poll_seconds"
+    if lane_complete; then
+        exit 0
+    fi
+done
+echo "Acquired grouped training-label lane lock: lane=$lane group=$lane_group"
+
+while (( minimum_available_mib > 0 )); do
+    available_mib=$(awk \
+        '/^MemAvailable:/ { print int($2 / 1024); exit }' /proc/meminfo)
+    if [[ "$available_mib" =~ ^[0-9]+$ ]] &&
+       (( available_mib >= minimum_available_mib )); then
+        break
+    fi
+    echo "Waiting for lane memory: lane=$lane available_mib=${available_mib:-unknown} required_mib=$minimum_available_mib"
+    sleep "$poll_seconds"
+    if lane_complete; then
+        exit 0
+    fi
+done
+
+exec nice -n "$nice_level" env \
+    PPAPLACE_ROOT="$repo" \
+    TRAINING_CIRCUITS="$training_circuits" \
+    LABEL_SUPERVISOR_ID="$supervisor_id" \
+    LABEL_BATCH_SIZE="${LABEL_BATCH_SIZE:-550}" \
+    MAX_PARALLEL="${MAX_PARALLEL:-$max_parallel}" \
+    NUM_CORES="${NUM_CORES:-4}" \
+    PPAPLACE_MEMORY_RESERVE_MIB="$memory_reserve_mib" \
+    bash "$repo/scripts/server/run-training-labels" "$output_root"

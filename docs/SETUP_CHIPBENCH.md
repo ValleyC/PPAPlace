@@ -1,98 +1,89 @@
-# ChiPBench Setup
+# ChiPBench and OpenROAD setup
 
-[ChiPBench](https://github.com/TILOS-AI-Institute/ChiPBench) provides the end-to-end OpenROAD evaluation flow used to generate post-GRT PPA labels and evaluate final placements.
+[ChiPBench](https://github.com/MIRALab-USTC/ChiPBench) provides the circuits
+and OpenROAD flow used for post-global-routing labels and final evaluation.
+Exact reproduction uses ChiPBench commit
+`ea28bebab06977b348a74d3fd07275bb828ca68e` and OpenROAD
+`v2.0-17198-g8396d0866`.
 
-## Docker Setup (Recommended)
-
-ChiPBench is distributed as a Docker image with all dependencies pre-installed.
-
-```bash
-# Pull the ChiPBench Docker image
-docker pull tuzj/chipbench:v1.0
-
-# Start container
-docker run -d --name chipbench tuzj/chipbench:v1.0 \
-    bash -c "while true; do sleep 3600; done"
-
-# Verify
-docker exec chipbench ls /ChiPBench/flow/designs/nangate45/
-```
-
-### Keep Container Alive
+## Obtain ChiPBench
 
 ```bash
-docker start chipbench
-docker exec -d chipbench bash -c 'while true; do sleep 3600; done'
+git clone https://github.com/MIRALab-USTC/ChiPBench.git
+cd ChiPBench
+git checkout ea28bebab06977b348a74d3fd07275bb828ca68e
 ```
 
-## Evaluation Workflow
+Follow the upstream repository's dataset instructions and verify that the
+following roots exist:
 
-### 1. Copy DEFs into Docker
+```text
+ChiPBench/dataset/data
+ChiPBench/flow/designs/nangate45
+```
+
+## Native Linux mode
+
+Install the reference OpenROAD, Yosys, and KLayout versions, then export their
+locations before invoking PPAPlace:
 
 ```bash
-# Copy placement DEFs from host to container
-docker cp data/dreamplace/bp_fe/ chipbench:/tmp/training_defs/
+export CHIPBENCH_ROOT=/path/to/ChiPBench
+export CHIPBENCH_FLOW_DIR="$CHIPBENCH_ROOT/flow"
+export CHIPBENCH_DATASET_ROOT="$CHIPBENCH_ROOT/dataset/data"
+export OPENROAD_EXE=/path/to/openroad
+export YOSYS_EXE=/path/to/yosys
+export KLAYOUT_CMD=/path/to/klayout
+
+"$OPENROAD_EXE" -version
+test -f "$CHIPBENCH_FLOW_DIR/designs/nangate45/bp_fe_top/config.mk"
 ```
 
-### 2. Run GRT Evaluation
-
-Copy `scripts/grt_eval.sh` into the container and run:
+Evaluate placement DEFs with:
 
 ```bash
-docker cp scripts/grt_eval.sh chipbench:/tmp/grt_eval.sh
-
-docker exec chipbench bash /tmp/grt_eval.sh \
-    bp_fe /tmp/training_defs /tmp/grt_jsons 8
+NUM_CORES=8 STAGE_TIMEOUT=7200 bash scripts/grt_eval.sh \
+  bp_fe /path/to/defs /path/to/grt_jsons 4
 ```
 
-This runs the OpenROAD flow (CTS + global routing) on each DEF with up to 8 parallel workers, producing one JSON per placement.
+Each successful JSON contains the post-GRT timing, power, and area fields used
+by PPAPlace. The script uses ChiPBench's global-placement mode for DREAMPlace
+outputs and cleans bulky per-run flow products after extracting the labels.
 
-### 3. Extract Results
+## Docker-compatible mode
+
+The same evaluator can run inside a ChiPBench-compatible container. Mount the
+repository and data instead of copying large run directories when possible:
 
 ```bash
-docker cp chipbench:/tmp/grt_jsons/ data/dreamplace/bp_fe/grt_jsons/
+docker run --rm \
+  -v "$PWD:/workspace/PPAPlace:ro" \
+  -v /path/to/defs:/data/defs:ro \
+  -v /path/to/grt_jsons:/data/grt_jsons \
+  tuzj/chipbench:v1.0 \
+  bash /workspace/PPAPlace/scripts/grt_eval.sh \
+    bp_fe /data/defs /data/grt_jsons 4
 ```
 
-Each JSON contains post-GRT metrics:
-- `globalroute__timing__setup__ws` (WNS)
-- `globalroute__timing__setup__tns` (TNS)
-- `globalroute__power__total` (Power)
+The native reference environment is preferred when reproducing the published
+corpus because it makes tool versions and resource controls explicit.
 
-## Evaluation Modes
+## Evaluation modes
 
-ChiPBench supports two placement evaluation modes:
+- `macro`: preserve input macro positions and re-place standard cells.
+- `global`: preserve the complete DREAMPlace placement state.
 
-- **`mode=macro`**: Only macro positions are taken from input DEF; standard cells are re-placed by OpenROAD. Use for evaluating macro-only methods.
-- **`mode=global`**: All component positions (macros + standard cells) are preserved from input DEF. Use for evaluating DREAMPlace outputs where standard cells are already optimized.
-
-PPAPlace uses `mode=global` for evaluating DREAMPlace-based placements.
-
-## Supported Circuits
-
-The 15 ChiPBench circuits used in our experiments:
-
-| Circuit | Macros | Std Cells | Role |
-|---------|--------|-----------|------|
-| bp_fe | 11 | 33K | Train |
-| bp_be12 | 12 | 40K | Train |
-| isa_npu | 15 | 55K | Train |
-| bp_multi | 20 | 85K | Train |
-| or1200 | 24 | 42K | Train |
-| swerv_wrapper43 | 43 | 120K | Train |
-| vga_lcd | 62 | 165K | Train |
-| ethernet | 64 | 82K | Train |
-| dft68 | 68 | 90K | Train |
-| mor1kx | 78 | 52K | Train |
-| swerv_wrapper | 28 | 120K | Test |
-| ariane133 | 133 | 180K | Test |
-| black_parrot | 52 | 427K | Test |
-| bp_be | 10 | 40K | Test |
-| ariane136 | 136 | 180K | Test |
+PPAPlace's training-label workflow uses the complete global placement.
 
 ## Troubleshooting
 
-**SPECIALNETS errors:** Some circuits (e.g., dft68) include SPECIALNETS sections that cause flow failures. The `grt_eval.sh` script strips these automatically.
-
-**CTS failures:** If CTS fails on a specific DEF, the placement likely has macros blocking clock tree construction. These configurations are excluded from training data.
-
-**Disk space:** Each evaluation produces ~500 MB of intermediate files. The script cleans up after extracting the JSON. Ensure at least 50 GB free space when running parallel evaluations.
+- **Missing design config:** check circuit aliases (`bp_fe` maps to
+  `bp_fe_top`, `bp_be` to `bp_be_top`, and `bp_multi` to `bp_multi_top`).
+- **CTS or routing failure:** retain the failure log but exclude the candidate
+  from the selected training corpus.
+- **Out of memory:** lower the final `grt_eval.sh` parallelism argument. It is
+  an upper bound; the script also uses circuit-specific and live-memory caps.
+- **Disk pressure:** keep `KEEP_FLOW_ARTIFACTS=0` for ordinary label
+  generation and store experiments outside the repository.
+- **Version drift:** record the OpenROAD commit and rerun all compared methods
+  with the same binary.

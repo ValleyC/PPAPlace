@@ -1,0 +1,25 @@
+[Unit]
+Description=PPAPlace persistent training-label lane for %i
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!%h/experiments/ppaplace/reproduction/.state/training_labels.pause
+
+[Service]
+Type=simple
+Environment=PPAPLACE_ROOT=%h/Code/PPAPlace
+Environment=POLL_SECONDS=60
+Environment=PPAPLACE_LANE_MIN_AVAILABLE_MIB=24576
+Environment=PPAPLACE_MEMORY_RESERVE_MIB=16384
+ExecStart=/usr/bin/bash %h/Code/PPAPlace/scripts/server/run-training-label-lane-service %h/experiments/ppaplace/reproduction/training_data %i
+Nice=10
+CPUWeight=10
+IOWeight=10
+Slice=ppaplace-training.slice
+MemoryHigh=20G
+MemoryMax=24G
+OOMPolicy=stop
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target

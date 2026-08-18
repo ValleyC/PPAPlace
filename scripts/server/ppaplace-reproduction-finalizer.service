@@ -1,0 +1,18 @@
+[Unit]
+Description=PPAPlace exact-5000/exact-200 reproduction finalizer
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=%h/Code/PPAPlace/scripts/server/run-reproduction-finalizer
+
+[Service]
+Type=simple
+Environment=POLL_SECONDS=300
+Environment=SNAPSHOT_AUDIT_MIN_AVAILABLE_KB=41943040
+ExecStart=/usr/bin/bash %h/Code/PPAPlace/scripts/server/run-reproduction-finalizer %h/experiments/ppaplace/reproduction
+Restart=on-failure
+RestartSec=300
+StandardOutput=append:%h/experiments/ppaplace/reproduction/reproduction_finalizer.log
+StandardError=inherit
+
+[Install]
+WantedBy=default.target

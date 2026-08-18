@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+repo="${PPAPLACE_ROOT:-$HOME/Code/PPAPlace}"
+dreamplace_root="${DREAMPLACE_ROOT:-$HOME/opt/DREAMPlace}"
+chipbench_root="${CHIPBENCH_ROOT:-$HOME/opt/ChiPBench}"
+benchmark_root="${CHIPBENCH_DATASET_ROOT:-$chipbench_root/dataset/data}"
+conda_exe="${CONDA_EXE:-$HOME/miniconda3/bin/conda}"
+conda_env="${DREAMPLACE_CONDA_ENV:-dreamplace}"
+exec "$conda_exe" run --no-capture-output -n "$conda_env" \
+    python "$repo/scripts/generate_data.py" \
+    --dreamplace_dir "$dreamplace_root" \
+    --benchmark_root "$benchmark_root" \
+    --dreamplace_cmd "$HOME/bin/dreamplace-chipbench" \
+    "$@"

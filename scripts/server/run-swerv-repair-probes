@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (($# < 3)); then
+  echo "usage: $0 REPRODUCTION_ROOT BATCH_NAME NAME:KEY=VALUE[,KEY=VALUE...]" >&2
+  exit 2
+fi
+
+reproduction_root=$1
+batch_name=$2
+shift 2
+
+repo_root=${PPAPLACE_ROOT:-"$HOME/Code/PPAPlace"}
+benchmark_root=${CHIPBENCH_DATA_ROOT:-"$HOME/opt/ChiPBench/dataset/data"}
+screen_root="$reproduction_root/label_fidelity/screens"
+raw_root="$reproduction_root/label_fidelity/raw"
+analysis_python=${DREAMPLACE_PYTHON:-"$HOME/miniconda3/envs/dreamplace/bin/python"}
+minimum_available_mib=${SWERV_PROBE_MINIMUM_AVAILABLE_MIB:-16384}
+analysis_output="$reproduction_root/label_fidelity/swerv_repair_probe_analysis.operator_${batch_name}.json"
+lock_path="$reproduction_root/label_fidelity/.swerv_repair_probe.lock"
+
+[[ $batch_name =~ ^[A-Za-z0-9_-]+$ ]] || {
+  echo "invalid batch name: $batch_name" >&2
+  exit 2
+}
+[[ -x "$repo_root/scripts/server/screen-rtlmp-floorplans" ]]
+[[ -f "$repo_root/scripts/analyze_swerv_repair_probes.py" ]]
+[[ -x "$analysis_python" ]]
+
+exec 9>"$lock_path"
+flock -n 9 || {
+  echo "another SweRV repair-probe supervisor holds $lock_path" >&2
+  exit 2
+}
+
+declare -a paused_pids=()
+resume_schedulers() {
+  local pid
+  for pid in "${paused_pids[@]}"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -CONT "$pid" 2>/dev/null || true
+      echo "$(date -u +%FT%TZ) resumed_scheduler pid=$pid"
+    fi
+  done
+}
+trap resume_schedulers EXIT INT TERM
+
+while read -r pid; do
+  [[ -n $pid ]] || continue
+  state=$(ps -o state= -p "$pid" | tr -d ' ')
+  if [[ $state != T && $state != t ]]; then
+    kill -STOP "$pid"
+    paused_pids+=("$pid")
+    echo "$(date -u +%FT%TZ) paused_scheduler pid=$pid"
+  fi
+done < <(pgrep -u "$USER" -f '/scripts/label_fidelity[.]sh ' || true)
+
+for specification in "$@"; do
+  name=${specification%%:*}
+  values=${specification#*:}
+  if [[ $name == "$specification" || ! $name =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "invalid probe specification: $specification" >&2
+    exit 2
+  fi
+  IFS=',' read -r -a make_args <<<"$values"
+  if ((${#make_args[@]} < 2)); then
+    echo "repair probes must be multi-parameter: $specification" >&2
+    exit 2
+  fi
+  for value in "${make_args[@]}"; do
+    [[ $value =~ ^RTLMP_(AREA_WT|WIRELENGTH_WT|BOUNDARY_WT|OUTLINE_WT|NOTCH_WT|DEAD_SPACE)=-?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || {
+      echo "invalid weight-only argument: $value" >&2
+      exit 2
+    }
+  done
+
+  available_mib=0
+  while ((available_mib < minimum_available_mib)); do
+    available_mib=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+    if ((available_mib < minimum_available_mib)); then
+      echo "$(date -u +%FT%TZ) memory_gate_wait available_mib=$available_mib required_mib=$minimum_available_mib"
+      sleep 30
+    fi
+  done
+  echo "$(date -u +%FT%TZ) memory_gate_passed available_mib=$available_mib"
+
+  probe_dir="$screen_root/swerv_diversity_probe_${batch_name}_${name}"
+  if [[ -e $probe_dir ]]; then
+    echo "refusing to overwrite existing probe directory: $probe_dir" >&2
+    exit 2
+  fi
+  echo "$(date -u +%FT%TZ) launching name=$name args=${make_args[*]}"
+  candidate_entry="$name ${make_args[*]}"
+  "$repo_root/scripts/server/screen-rtlmp-floorplans" \
+    swerv "$raw_root" "$probe_dir" "$candidate_entry"
+
+  for required in \
+    "$probe_dir/$name.args" \
+    "$probe_dir/$name.def" \
+    "$probe_dir/$name.floorplan.log" \
+    "$probe_dir/screen_manifest.json"; do
+    [[ -s $required ]] || {
+      echo "missing or empty completed probe artifact: $required" >&2
+      exit 1
+    }
+  done
+  grep -q '=' "$probe_dir/$name.args" || {
+    echo "completed probe argument file contains no weights: $probe_dir/$name.args" >&2
+    exit 1
+  }
+
+  "$analysis_python" "$repo_root/scripts/analyze_swerv_repair_probes.py" \
+    --benchmark_root "$benchmark_root" \
+    --screen_root "$screen_root" \
+    --output "$analysis_output"
+
+  if "$analysis_python" - "$analysis_output" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding='utf-8') as stream:
+    report = json.load(stream)
+print(json.dumps({
+    'probe_count': report['probe_count'],
+    'compliant_probe_count': report['compliant_probe_count'],
+    'all_weak_macros_new_probe_count':
+        report['all_weak_macros_new_probe_count'],
+    'mutually_weak_macro_distinct_probe_pair_count':
+        report['mutually_weak_macro_distinct_probe_pair_count'],
+    'feasible_repair_count': report['feasible_repair_count'],
+    'repair_ready': report['repair_ready'],
+    'output': sys.argv[1],
+}, indent=2, sort_keys=True))
+sys.exit(0 if report['repair_ready'] else 1)
+PY
+  then
+    echo "$(date -u +%FT%TZ) repair_ready stopping_early_after=$name"
+    exit 0
+  fi
+done
+
+echo "$(date -u +%FT%TZ) search_exhausted_without_repair"
+exit 1

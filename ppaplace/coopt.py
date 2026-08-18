@@ -39,6 +39,9 @@ class PPACoObjective:
         self.edge_index = torch.tensor(
             circuit_data['edge_index'], dtype=torch.long,
         ).to(device)
+        self.edge_weight = torch.tensor(
+            circuit_data['edge_weights'], dtype=torch.float32,
+        ).to(device)
         self.nets = circuit_data['nets']
 
         # Pre-compute static features
@@ -105,6 +108,7 @@ class PPACoObjective:
 
         pred = self.model(
             node_feat.unsqueeze(0), self.edge_index, spatial.unsqueeze(0),
+            self.edge_weight,
         )
         ppa_loss = pred[0, 0] + pred[0, 1]  # WNS + TNS
         ppa_loss.backward()

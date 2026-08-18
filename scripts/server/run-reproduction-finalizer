@@ -1,0 +1,596 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=${PPAPLACE_ROOT:-$HOME/Code/PPAPlace}
+root=${1:-$HOME/experiments/ppaplace/reproduction}
+poll_seconds=${POLL_SECONDS:-300}
+analysis_python=${ANALYSIS_PYTHON:-$HOME/miniconda3/envs/dreamplace/bin/python}
+benchmark_root=${BENCHMARK_ROOT:-$HOME/opt/ChiPBench/dataset/data}
+snapshot_audit_min_available_kb=${SNAPSHOT_AUDIT_MIN_AVAILABLE_KB:-41943040}
+state_dir="$root/.state"
+mkdir -p "$state_dir"
+training_root="$root/training_data"
+training_audit_root="$training_root/audit_snapshots"
+final_training_snapshot="$training_audit_root/operator_training_frozen_exact5000_final"
+final_training_pointer="$training_audit_root/operator_training_exact5000_final_pointer.json"
+final_training_certificate="$training_audit_root/operator_training_exact5000_final_certified"
+final_fidelity_preflight="$root/label_fidelity/final_preflight.json"
+failed_fidelity_preflight="$root/label_fidelity/final_preflight.failed.json"
+final_label_analysis="$root/label_fidelity/analysis/table1_final200"
+label_analysis_root="$root/label_fidelity/analysis"
+final_congestion_analysis="$root/label_fidelity/analysis/congestion_final200"
+
+runner_pid_file="$state_dir/reproduction_finalizer.pid"
+runner_lock_file="$state_dir/reproduction_finalizer.lock"
+done_file="$state_dir/reproduction_finalizer.done"
+failed_file="$state_dir/reproduction_finalizer.failed"
+if [[ -s "$runner_pid_file" ]]; then
+    old_pid=$(<"$runner_pid_file")
+    if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null &&
+       tr '\0' ' ' <"/proc/$old_pid/cmdline" |
+           grep -q 'run-reproduction-finalizer'; then
+        echo "Reproduction finalizer is already running: PID $old_pid" >&2
+        exit 3
+    fi
+fi
+exec 9>"$runner_lock_file"
+if ! flock -n 9; then
+    echo "Reproduction finalizer lock is already held." >&2
+    exit 3
+fi
+printf '%s\n' "$$" >"$runner_pid_file"
+cleanup_runner_pid() {
+    local rc=$?
+    if [[ -f "$runner_pid_file" ]] &&
+       [[ $(<"$runner_pid_file") == "$$" ]]; then
+        rm -f "$runner_pid_file"
+    fi
+    if [[ $rc -ne 0 ]]; then
+        printf '%s rc=%s\n' "$(date -u +%FT%TZ)" "$rc" >"$failed_file"
+    fi
+    return "$rc"
+}
+trap cleanup_runner_pid EXIT
+
+if [[ ! -x "$analysis_python" ]]; then
+    echo "Analysis Python is not executable: $analysis_python" >&2
+    exit 1
+fi
+if ! [[ "$snapshot_audit_min_available_kb" =~ ^[0-9]+$ ]]; then
+    echo "SNAPSHOT_AUDIT_MIN_AVAILABLE_KB must be a nonnegative integer." >&2
+    exit 2
+fi
+if [[ -f "$done_file" ]] && python3 - "$root/completion_audit.json" <<'PY'
+import json
+import sys
+try:
+    report = json.load(open(sys.argv[1], encoding='utf-8'))
+except (OSError, ValueError):
+    raise SystemExit(1)
+raise SystemExit(0 if report.get('passed') is True else 1)
+PY
+then
+    echo "Strict completion audit is already sealed."
+    exit 0
+fi
+rm -f "$failed_file"
+
+final_training_certificate_valid() {
+    python3 - "$final_training_certificate/certificate.json" <<'PY' \
+        >/dev/null 2>&1
+import json
+import os
+import sys
+try:
+    report = json.load(open(sys.argv[1], encoding='utf-8'))
+except (OSError, ValueError):
+    raise SystemExit(1)
+expected = {
+    'bp_fe', 'bp_be12', 'isa_npu', 'bp_multi', 'or1200',
+    'swerv_wrapper43', 'vga_lcd', 'ethernet', 'dft68', 'mor1kx',
+}
+if (
+    report.get('passed') is not True
+    or report.get('status') != 'frozen_content_and_tensor_certified'
+    or report.get('total_pair_count') != 5000
+    or report.get('expected_counts')
+        != {circuit: 500 for circuit in expected}
+    or set(report.get('expected_signatures', {})) != expected
+    or not all(report.get('checks', {}).values())
+):
+    raise SystemExit(1)
+PY
+}
+
+freeze_and_certify_training_snapshot() {
+    local circuit count signature available_kb
+    local -a circuits=()
+    local -a count_args=()
+    local -a signature_args=()
+    mkdir -p "$training_audit_root"
+
+    if final_training_certificate_valid; then
+        echo "Exact-5,000 frozen training certificate already passes."
+        return
+    fi
+
+    while IFS=$'\t' read -r circuit count signature; do
+        [[ -n "$circuit" ]] || continue
+        circuits+=("$circuit")
+        count_args+=(--expected_count "$circuit=$count")
+        signature_args+=(--expected_signature "$circuit=$signature")
+    done < <(python3 - "$repo" "$training_root" <<'PY'
+import hashlib
+import os
+import re
+import runpy
+import sys
+
+repo, root = sys.argv[1:]
+audit = runpy.run_path(os.path.join(
+    repo, 'scripts', 'audit_reproduction.py'))
+total = 0
+for circuit in audit['TRAINING_CIRCUITS']:
+    grt_dir = os.path.join(root, circuit, 'grt_jsons')
+    names = sorted(
+        name for name in os.listdir(grt_dir)
+        if re.fullmatch(r'cfg_\d+_final_grt\.json', name))
+    if len(names) != 500:
+        raise SystemExit(
+            f'{circuit}: expected exactly 500 labels, found {len(names)}')
+    digest = hashlib.sha256()
+    for name in names:
+        digest.update(name.encode('utf-8'))
+        digest.update(b'\n')
+    print(f'{circuit}\t{len(names)}\t{digest.hexdigest()}')
+    total += len(names)
+if total != 5000:
+    raise SystemExit(f'expected exactly 5000 labels, found {total}')
+PY
+)
+    if [[ ${#circuits[@]} -ne 10 ||
+          ${#count_args[@]} -ne 20 ||
+          ${#signature_args[@]} -ne 20 ]]; then
+        echo "Failed to construct the exact-5,000 snapshot contract." >&2
+        return 1
+    fi
+
+    if [[ ! -e "$final_training_snapshot" ]]; then
+        "$analysis_python" "$repo/scripts/freeze_training_snapshot.py" \
+            --root "$training_root" \
+            --output "$final_training_snapshot" \
+            --circuits "${circuits[@]}" \
+            "${count_args[@]}" "${signature_args[@]}"
+    fi
+
+    python3 - "$final_training_pointer" "$final_training_snapshot" \
+        "${circuits[@]}" -- "${count_args[@]}" \
+        "${signature_args[@]}" <<'PY'
+import datetime
+import hashlib
+import json
+import os
+import re
+import sys
+
+pointer = sys.argv[1]
+snapshot = os.path.realpath(sys.argv[2])
+separator = sys.argv.index('--')
+circuits = sys.argv[3:separator]
+assignments = sys.argv[separator + 1:]
+counts = {}
+signatures = {}
+index = 0
+while index < len(assignments):
+    option, value = assignments[index:index + 2]
+    circuit, value = value.split('=', 1)
+    if option == '--expected_count':
+        counts[circuit] = int(value)
+    elif option == '--expected_signature':
+        signatures[circuit] = value
+    else:
+        raise SystemExit(f'unexpected snapshot assignment: {option}')
+    index += 2
+if (
+    len(circuits) != 10
+    or set(circuits) != set(counts) or set(circuits) != set(signatures)
+    or set(counts.values()) != {500}
+    or sum(counts.values()) != 5000
+    or any(re.fullmatch(r'[0-9a-f]{64}', value) is None
+           for value in signatures.values())
+):
+    raise SystemExit('invalid exact-5000 pointer contract')
+manifest = os.path.join(snapshot, 'snapshot_manifest.json')
+with open(manifest, 'rb') as stream:
+    manifest_sha = hashlib.sha256(stream.read()).hexdigest()
+manifest_data = json.load(open(manifest, encoding='utf-8'))
+if (
+    manifest_data.get('total_pair_count') != 5000
+    or set(manifest_data.get('circuits', {})) != set(circuits)
+    or any(
+        manifest_data['circuits'][circuit].get('count') != 500
+        or manifest_data['circuits'][circuit].get('filename_sha256')
+            != signatures[circuit]
+        for circuit in circuits
+    )
+):
+    raise SystemExit('frozen exact-5000 manifest contract is invalid')
+row = {
+    'schema_version': 1,
+    'created_at_utc': datetime.datetime.now(
+        datetime.timezone.utc).isoformat(),
+    'passed': True,
+    'status': 'frozen_pending_content_and_tensor_audits',
+    'snapshot_dir': snapshot,
+    'snapshot_manifest_sha256': manifest_sha,
+    'total_pair_count': 5000,
+    'expected_counts': [
+        f'{circuit}={counts[circuit]}' for circuit in circuits],
+    'expected_signatures': [
+        f'{circuit}={signatures[circuit]}' for circuit in circuits],
+}
+if os.path.exists(pointer):
+    existing = json.load(open(pointer, encoding='utf-8'))
+    comparable = dict(existing)
+    comparable.pop('created_at_utc', None)
+    expected = dict(row)
+    expected.pop('created_at_utc', None)
+    if comparable != expected:
+        raise SystemExit('existing exact-5000 pointer contract differs')
+else:
+    temporary = f'{pointer}.tmp-{os.getpid()}'
+    with open(temporary, 'x', encoding='utf-8') as stream:
+        json.dump(row, stream, indent=2, sort_keys=True)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(temporary, 0o444)
+    os.rename(temporary, pointer)
+PY
+
+    while (( snapshot_audit_min_available_kb > 0 )); do
+        available_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+        if [[ "$available_kb" =~ ^[0-9]+$ ]] &&
+           (( available_kb >= snapshot_audit_min_available_kb )); then
+            break
+        fi
+        echo "Exact-5,000 tensor certificate memory wait: available_kb=${available_kb:-unknown} required_kb=$snapshot_audit_min_available_kb"
+        sleep "$poll_seconds" 9>&-
+    done
+
+    if [[ ! -e "$final_training_certificate" ]]; then
+        nice -n 15 ionice -c3 "$analysis_python" \
+            "$repo/scripts/certify_frozen_training_snapshot.py" \
+            --pointer "$final_training_pointer" \
+            --repo_root "$repo" \
+            --benchmark_root "$benchmark_root" \
+            --audit_python "$analysis_python" \
+            --output "$final_training_certificate" 9>&-
+    fi
+    if ! final_training_certificate_valid; then
+        echo "Exact-5,000 frozen training certificate did not pass." >&2
+        return 1
+    fi
+}
+
+run_final_fidelity_preflight() {
+    local temporary="$final_fidelity_preflight.tmp.$$"
+    local audit_ok=0
+    rm -f "$temporary"
+    if nice -n 15 ionice -c3 "$analysis_python" \
+        "$repo/scripts/audit_live_fidelity.py" \
+        --root "$root" --output "$temporary" \
+        >/dev/null 9>&-; then
+        audit_ok=1
+    fi
+    if (( audit_ok == 1 )) &&
+       python3 - "$temporary" <<'PY'
+import json
+import sys
+try:
+    report = json.load(open(sys.argv[1], encoding='utf-8'))
+except (OSError, ValueError):
+    raise SystemExit(1)
+circuits = report.get('circuits', {})
+if (
+    report.get('passed') is not True
+    or report.get('content_passed') is not True
+    or report.get('corpus_complete') is not True
+    or report.get('status') != 'complete'
+    or report.get('expected_circuit_count') != 10
+    or report.get('observed_screen_circuit_count') != 10
+    or report.get('expected_flow_count') != 200
+    or report.get('completed_flow_count') != 200
+    or len(circuits) != 10
+    or any(
+        row.get('passed') is not True
+        or row.get('comparison_ready') is not True
+        or row.get('completed_flow_count') != 20
+        or row.get('completed_manifest_count') != 20
+        or not all(row.get('checks', {}).values())
+        for row in circuits.values()
+    )
+):
+    raise SystemExit(1)
+PY
+    then
+        mv "$temporary" "$final_fidelity_preflight"
+        rm -f "$failed_fidelity_preflight"
+        return 0
+    fi
+    if [[ -s "$temporary" ]]; then
+        mv -f "$temporary" "$failed_fidelity_preflight"
+    else
+        rm -f "$temporary"
+    fi
+    echo "The exact-200 comprehensive fidelity preflight did not pass." >&2
+    return 1
+}
+
+publish_final_label_analysis() {
+    python3 - "$final_label_analysis" "$label_analysis_root" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+source_dir, target_dir = map(os.path.realpath, sys.argv[1:])
+hashed_names = {
+    'per_placement_metrics.csv',
+    'per_circuit_correlations.csv',
+    'manuscript_wns_comparison.csv',
+    'placement_collisions.csv',
+    'summary.json',
+    'manuscript_values.json',
+    'table_rank_corr.tex',
+    'table_rank_corr_wns_wide.tex',
+    'label_fidelity_correlations.png',
+    'label_fidelity_correlations.pdf',
+}
+
+required_names = hashed_names | {'analysis_manifest.json'}
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+manifest_path = os.path.join(source_dir, 'analysis_manifest.json')
+summary_path = os.path.join(source_dir, 'summary.json')
+try:
+    manifest = json.load(open(manifest_path, encoding='utf-8'))
+    summary = json.load(open(summary_path, encoding='utf-8'))
+except (OSError, ValueError) as exc:
+    raise SystemExit(f'invalid staged final label analysis: {exc}')
+
+outputs = manifest.get('files', {})
+completeness = summary.get('completeness', {})
+if (
+    manifest.get('status') != 'success'
+    or set(outputs) != hashed_names
+    or summary.get('expected_placements') != 200
+    or summary.get('observed_placements') != 200
+    or len(completeness) != 10
+    or any(
+        row.get('successful') != 20 or row.get('missing') != []
+        for row in completeness.values()
+    )
+    or summary.get('manuscript_200_unique_placements_reproduced') is not True
+    or summary.get('all_individual_macros_mobile') is not True
+    or summary.get('all_stage_label_content_valid') is not True
+):
+    raise SystemExit('staged final label analysis fails its exact-200 contract')
+
+for name in sorted(required_names):
+    source = os.path.join(source_dir, name)
+    if not os.path.isfile(source) or os.path.getsize(source) <= 0:
+        raise SystemExit(f'missing staged final label analysis file: {name}')
+    if name in hashed_names:
+        item = outputs[name]
+        if (
+            item.get('bytes') != os.path.getsize(source)
+            or item.get('sha256') != sha256(source)
+        ):
+            raise SystemExit(f'staged final label analysis hash mismatch: {name}')
+
+os.makedirs(target_dir, exist_ok=True)
+for name in sorted(required_names):
+    source = os.path.join(source_dir, name)
+    target = os.path.join(target_dir, name)
+    if os.path.lexists(target):
+        if not os.path.isfile(target) or sha256(target) != sha256(source):
+            raise SystemExit(
+                f'refusing to replace differing final label analysis: {target}')
+        continue
+    temporary = f'{target}.tmp-{os.getpid()}'
+    os.link(source, temporary)
+    os.chmod(temporary, 0o444)
+    os.rename(temporary, target)
+
+for name in required_names:
+    os.chmod(os.path.join(source_dir, name), 0o444)
+os.chmod(source_dir, 0o555)
+print('Published immutable exact-200 label analysis into the canonical audit path.')
+PY
+}
+
+final_congestion_analysis_valid() {
+    python3 - "$final_congestion_analysis" <<'PY' >/dev/null 2>&1
+import hashlib
+import json
+import os
+import sys
+
+directory = os.path.realpath(sys.argv[1])
+hashed_names = {
+    'per_placement_congestion.csv',
+    'per_circuit_congestion_summary.csv',
+    'summary.json',
+}
+required_names = hashed_names | {'analysis_manifest.json'}
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+try:
+    manifest = json.load(open(
+        os.path.join(directory, 'analysis_manifest.json'), encoding='utf-8'))
+    summary = json.load(open(
+        os.path.join(directory, 'summary.json'), encoding='utf-8'))
+except (OSError, ValueError):
+    raise SystemExit(1)
+
+outputs = manifest.get('outputs', {})
+if (
+    set(outputs) != hashed_names
+    or summary.get('complete') is not True
+    or summary.get('expected_placements') != 200
+    or summary.get('parsed_placements') != 200
+    or summary.get('missing') != []
+    or summary.get('parse_errors') != []
+    or summary.get('all_parsed_have_grt_and_drt_metrics') is not True
+):
+    raise SystemExit(1)
+
+for name in required_names:
+    path = os.path.join(directory, name)
+    if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+        raise SystemExit(1)
+    if name in hashed_names:
+        item = outputs[name]
+        if (
+            item.get('bytes') != os.path.getsize(path)
+            or item.get('sha256') != sha256(path)
+        ):
+            raise SystemExit(1)
+PY
+}
+
+while true; do
+    if python3 - "$root" "$repo" <<'PY'
+import glob
+import json
+import os
+import runpy
+import sys
+
+root, repo = sys.argv[1:]
+audit = runpy.run_path(os.path.join(
+    repo, 'scripts', 'audit_reproduction.py'))
+training_circuits = audit['TRAINING_CIRCUITS']
+fidelity_circuits = audit['FIDELITY_CIRCUITS']
+configs = audit['FIDELITY_CONFIGS']
+
+for circuit in training_circuits:
+    directory = os.path.join(root, 'training_data', circuit)
+    try:
+        manifest = json.load(open(
+            os.path.join(directory, 'selected_manifest.json'),
+            encoding='utf-8'))
+    except (OSError, ValueError):
+        raise SystemExit(1)
+    samples = manifest.get('samples', [])
+    if (manifest.get('status') != 'sealed'
+            or manifest.get('selection_sealed') is not True
+            or manifest.get('selected_count') != 500 or len(samples) != 500
+            or len({row.get('config_id') for row in samples}) != 500
+            or len(glob.glob(os.path.join(
+                directory, 'cfg_*_final.def'))) != 500
+            or len(glob.glob(os.path.join(
+                directory, 'grt_jsons',
+                'cfg_*_final_grt.json'))) != 500):
+        raise SystemExit(1)
+
+for circuit in fidelity_circuits:
+    directory = os.path.join(root, 'label_fidelity', 'raw', circuit)
+    shared_path = os.path.join(directory, '_shared_synthesis', 'manifest.json')
+    try:
+        shared = json.load(open(shared_path, encoding='utf-8'))
+    except (OSError, ValueError):
+        raise SystemExit(1)
+    if shared.get('status') != 'success':
+        raise SystemExit(1)
+    observed = set()
+    for config in configs:
+        path = os.path.join(directory, config, 'manifest.json')
+        try:
+            manifest = json.load(open(path, encoding='utf-8'))
+        except (OSError, ValueError):
+            raise SystemExit(1)
+        if (manifest.get('status') != 'success'
+                or manifest.get('circuit') != circuit
+                or manifest.get('config') != config):
+            raise SystemExit(1)
+        observed.add(config)
+    artifact_dirs = {
+        os.path.basename(path)
+        for path in glob.glob(os.path.join(directory, '*'))
+        if os.path.isdir(path) and not os.path.basename(path).startswith('_')
+    }
+    if observed != set(configs) or artifact_dirs != set(configs):
+        raise SystemExit(1)
+PY
+    then
+        break
+    fi
+    echo "Waiting for exact 5,000 training pairs and 200 fidelity flows."
+    sleep "$poll_seconds" 9>&-
+done
+
+echo "All reproduction flow prerequisites are sealed; running the exact-200 comprehensive fidelity preflight."
+run_final_fidelity_preflight
+
+echo "All reproduction flow prerequisites are sealed; freezing and certifying exact 5,000 training pairs."
+freeze_and_certify_training_snapshot
+
+echo "All reproduction flow prerequisites are sealed; running analysis."
+if [[ ! -e "$final_label_analysis" ]]; then
+    "$analysis_python" "$repo/scripts/analyze_label_fidelity.py" \
+        --artifact_root "$root/label_fidelity/raw" \
+        --benchmark_root "$benchmark_root" \
+        --output_dir "$final_label_analysis" \
+        --bootstrap 1000 --seed 42 9>&-
+fi
+publish_final_label_analysis
+
+if [[ -e "$final_congestion_analysis" ]]; then
+    if ! final_congestion_analysis_valid; then
+        echo "Existing final congestion analysis fails validation: $final_congestion_analysis" >&2
+        exit 1
+    fi
+    echo "Reusing the validated final congestion analysis."
+else
+    echo "Generating descriptive congestion characterization for all 200 fidelity placements."
+    "$analysis_python" "$repo/scripts/analyze_fidelity_congestion.py" \
+        --artifact_root "$root/label_fidelity/raw" \
+        --output_dir "$final_congestion_analysis" 9>&-
+fi
+if ! final_congestion_analysis_valid; then
+    echo "The final congestion analysis did not pass its exact-200 contract." >&2
+    exit 1
+fi
+chmod 0444 "$final_congestion_analysis"/*
+chmod 0555 "$final_congestion_analysis"
+
+echo "Refreshing workflow provenance for the final immutable audit."
+"$analysis_python" "$repo/scripts/refresh_provenance.py" \
+    --repo_root "$repo" --reproduction_root "$root" \
+    --reason "exact-5000 and exact-200 final completion audit" 9>&-
+
+echo "Analysis complete; running strict hash audit."
+"$analysis_python" "$repo/scripts/audit_reproduction.py" \
+    --root "$root" --verify_hashes 9>&-
+
+date -u +%FT%TZ >"$done_file"
+rm -f "$failed_file"
+echo "PPAPlace reproduction is complete and strictly audited."

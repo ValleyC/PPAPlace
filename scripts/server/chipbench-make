@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+. "$HOME/bin/chipbench-env.sh"
+exec make -C "$CHIPBENCH_FLOW_DIR" "$@"

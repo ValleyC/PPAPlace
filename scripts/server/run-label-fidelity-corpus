@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=${PPAPLACE_ROOT:-$HOME/Code/PPAPlace}
+output_root=${1:-$HOME/experiments/ppaplace/reproduction/label_fidelity/raw}
+max_parallel=${MAX_PARALLEL:-8}
+num_cores=${NUM_CORES:-4}
+poll_seconds=${FIDELITY_POLL_SECONDS:-60}
+circuit_attempts=${FIDELITY_CIRCUIT_ATTEMPTS:-5}
+retry_delay_seconds=${FIDELITY_RETRY_DELAY_SECONDS:-300}
+state_dir="$(dirname "$output_root")/.state"
+completion_audit="$(dirname "$output_root")/recovery_controls/operator_fidelity_exact200_comprehensive_audit_20260804T0922Z.json"
+completion_audit_sha256=9cb4cea81e522740a50b80fcd7dc31bbe62821858b8b698500ed3a73af3d1ec7
+
+canonical_exact200_complete() {
+    python3 - "$completion_audit" "$completion_audit_sha256" <<'PY' \
+        >/dev/null 2>&1
+import hashlib
+import json
+import os
+import stat
+import sys
+
+path, expected_sha256 = sys.argv[1:]
+try:
+    before = os.stat(path)
+    with open(path, "rb") as stream:
+        data = stream.read()
+    after = os.stat(path)
+    payload = json.loads(data)
+except (OSError, ValueError):
+    raise SystemExit(1)
+identity = lambda value: (
+    value.st_dev,
+    value.st_ino,
+    value.st_size,
+    value.st_mtime_ns,
+    value.st_ctime_ns,
+)
+passed = (
+    identity(before) == identity(after)
+    and len(data) == before.st_size
+    and stat.S_IMODE(before.st_mode) == 0o444
+    and hashlib.sha256(data).hexdigest() == expected_sha256
+    and payload.get("passed") is True
+    and payload.get("content_passed") is True
+    and payload.get("corpus_complete") is True
+    and payload.get("completed_flow_count") == 200
+    and payload.get("expected_flow_count") == 200
+)
+raise SystemExit(0 if passed else 1)
+PY
+}
+
+if canonical_exact200_complete; then
+    echo "Canonical exact-200 fidelity corpus is already complete and immutable; no generation or analysis is required."
+    exit 0
+fi
+
+if ! [[ "$circuit_attempts" =~ ^[1-9][0-9]*$ ]]; then
+    echo "FIDELITY_CIRCUIT_ATTEMPTS must be a positive integer." >&2
+    exit 2
+fi
+if ! [[ "$retry_delay_seconds" =~ ^[0-9]+$ ]]; then
+    echo "FIDELITY_RETRY_DELAY_SECONDS must be a nonnegative integer." >&2
+    exit 2
+fi
+
+circuits=(bp_be bp_fe bp_be12 isa_npu swerv vga_lcd ethernet dft68 mor1kx ariane133)
+mkdir -p "$output_root" "$state_dir"
+
+runner_pid_file="$state_dir/label_fidelity.pid"
+runner_lock_file="$state_dir/label_fidelity.lock"
+if [[ -s "$runner_pid_file" ]]; then
+    old_pid=$(<"$runner_pid_file")
+    if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null &&
+       tr '\0' ' ' <"/proc/$old_pid/cmdline" |
+           grep -q 'run-label-fidelity-corpus'; then
+        echo "Label-fidelity supervisor is already running: PID $old_pid" >&2
+        exit 3
+    fi
+fi
+exec 9>"$runner_lock_file"
+if ! flock -n 9; then
+    echo "Label-fidelity supervisor lock is already held." >&2
+    exit 3
+fi
+printf '%s\n' "$$" >"$runner_pid_file"
+cleanup_runner_pid() {
+    [[ -f "$runner_pid_file" ]] || return 0
+    if [[ $(<"$runner_pid_file") == "$$" ]]; then
+        rm -f "$runner_pid_file"
+    fi
+}
+trap cleanup_runner_pid EXIT
+
+overall=0
+for circuit in "${circuits[@]}"; do
+    echo "=== Label fidelity circuit: $circuit ==="
+    fidelity_pattern="scripts/label_fidelity.sh $circuit $output_root"
+    circuit_complete=0
+    for ((attempt=1; attempt<=circuit_attempts; attempt++)); do
+        while pgrep -f "$fidelity_pattern" >/dev/null; do
+            echo "Waiting for existing label-fidelity circuit: $circuit"
+            sleep "$poll_seconds" 9>&-
+        done
+        if bash "$repo/scripts/label_fidelity.sh" \
+            "$circuit" "$output_root" "$max_parallel" "$num_cores" 9>&-; then
+            circuit_complete=1
+            break
+        fi
+        echo "Circuit $circuit incomplete after attempt $attempt/$circuit_attempts; successful configurations remain resumable." >&2
+        if (( attempt < circuit_attempts )); then
+            sleep "$retry_delay_seconds" 9>&-
+        fi
+    done
+    if (( circuit_complete == 0 )); then
+        overall=1
+        echo "Circuit $circuit remains incomplete after $circuit_attempts attempts." >&2
+    fi
+done
+
+if (( overall != 0 )); then
+    echo "Label-fidelity corpus remains incomplete; analysis is deferred." >&2
+    exit "$overall"
+fi
+
+exec "${CONDA_EXE:-$HOME/miniconda3/bin/conda}" run --no-capture-output -n "${DREAMPLACE_CONDA_ENV:-dreamplace}" \
+    python "$repo/scripts/analyze_label_fidelity.py" \
+    --artifact_root "$output_root" \
+    --benchmark_root "${CHIPBENCH_DATASET_ROOT:-$HOME/opt/ChiPBench/dataset/data}" \
+    --output_dir "$(dirname "$output_root")/analysis"

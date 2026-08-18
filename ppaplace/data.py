@@ -3,6 +3,7 @@
 import os
 import re
 import json
+import math
 import numpy as np
 from typing import Dict, List, Tuple, Optional
 
@@ -98,14 +99,22 @@ def _parse_def_components(text: str, lef_macros: Dict) -> Tuple[List[dict], List
     if not comp_match:
         return [], []
 
-    pattern = re.compile(
-        r'-\s+(\S+)\s+(\S+)\s+\+\s+(PLACED|FIXED)\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)\s+(\S+)\s*;'
-    )
-
     macros, stdcells = [], []
-    for match in pattern.finditer(comp_match.group(1)):
-        inst_name, inst_type = match.group(1), match.group(2)
-        x, y, orient = int(match.group(4)), int(match.group(5)), match.group(6)
+    for block in re.split(
+            r'(?:^|\n)\s*-\s+', comp_match.group(1)):
+        block = block.strip()
+        if not block:
+            continue
+        header = re.match(r'(\S+)\s+(\S+)', block)
+        placement = re.search(
+            r'\+\s+(PLACED|FIXED)\s+'
+            r'\(\s*(-?\d+)\s+(-?\d+)\s*\)\s+(\S+)',
+            block, re.DOTALL)
+        if not header or not placement:
+            continue
+        inst_name, inst_type = header.groups()
+        x, y = int(placement.group(2)), int(placement.group(3))
+        orient = placement.group(4)
 
         if inst_type in lef_macros and lef_macros[inst_type]['is_macro']:
             macros.append({
@@ -117,6 +126,8 @@ def _parse_def_components(text: str, lef_macros: Dict) -> Tuple[List[dict], List
             stdcells.append({
                 'name': inst_name, 'type': inst_type,
                 'x': x, 'y': y, 'orient': orient,
+                'size_microns': lef_macros.get(
+                    inst_type, {}).get('size', (0.0, 0.0)),
             })
 
     return macros, stdcells
@@ -138,6 +149,27 @@ def _parse_def_nets(text: str) -> List[List[Tuple[str, str]]]:
             nets.append(pin_refs)
 
     return nets
+
+
+def _parse_def_pins(text: str) -> Dict[str, Tuple[int, int]]:
+    """Parse placed top-level DEF pins by pin name."""
+    pins_match = re.search(
+        r'PINS\s+\d+\s*;(.*?)END PINS', text, re.DOTALL)
+    if not pins_match:
+        return {}
+
+    pins = {}
+    for block in re.split(r'\n\s*-\s+', pins_match.group(1)):
+        block = block.strip()
+        if not block:
+            continue
+        name = block.split(None, 1)[0]
+        placed = re.search(
+            r'\+\s+(?:PLACED|FIXED)\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)',
+            block, re.DOTALL)
+        if placed:
+            pins[name] = (int(placed.group(1)), int(placed.group(2)))
+    return pins
 
 
 # ---------------------------------------------------------------------------
@@ -192,14 +224,56 @@ def load_chipbench_circuit(data_dir: str, circuit_name: Optional[str] = None,
     die_area = header['die_area']
     core_area = header['core_area']
 
-    macros, _ = _parse_def_components(def_text, lef_macros)
+    macros, stdcells = _parse_def_components(def_text, lef_macros)
     raw_nets = _parse_def_nets(def_text)
+    top_pins = _parse_def_pins(def_text)
+    declared_components = re.search(
+        r'COMPONENTS\s+(\d+)\s*;', def_text)
+    if (
+        declared_components
+        and len(macros) + len(stdcells)
+            != int(declared_components.group(1))
+    ):
+        raise ValueError(
+            f'Parsed {len(macros) + len(stdcells)} of '
+            f'{declared_components.group(1)} declared components in '
+            f'{def_path}')
 
     if len(macros) == 0:
         raise ValueError(f"No macros found in {def_path}")
 
     V = len(macros)
     macro_name_to_idx = {m['name']: i for i, m in enumerate(macros)}
+
+    # Keep a complete mixed-size component view for the manuscript's spatial
+    # branch.  Macro graph indices remain unchanged and occupy the first V
+    # entries; candidate DEF parsing maps by instance name, so this internal
+    # ordering does not depend on component order in the source DEF.
+    components = macros + stdcells
+    component_name_to_idx = {
+        component['name']: index
+        for index, component in enumerate(components)
+    }
+    component_sizes_def = np.zeros((len(components), 2), dtype=np.float64)
+    component_positions_bl_def = np.zeros(
+        (len(components), 2), dtype=np.float64)
+    component_orientations = []
+    for index, component in enumerate(components):
+        width_um, height_um = component['size_microns']
+        component_sizes_def[index] = [
+            width_um * def_units, height_um * def_units]
+        component_positions_bl_def[index] = [
+            component['x'], component['y']]
+        component_orientations.append(component['orient'])
+    invalid_size_indices = np.flatnonzero(
+        np.any(component_sizes_def <= 0, axis=1))
+    if len(invalid_size_indices):
+        examples = [
+            (components[index]['name'], components[index]['type'])
+            for index in invalid_size_indices[:10]]
+        raise ValueError(
+            f'{len(invalid_size_indices)} components have missing or '
+            f'nonpositive LEF sizes in {def_path}: {examples}')
 
     sizes_def = np.zeros((V, 2), dtype=np.float64)
     positions_bl_def = np.zeros((V, 2), dtype=np.float64)
@@ -245,25 +319,81 @@ def load_chipbench_circuit(data_dir: str, circuit_name: Optional[str] = None,
     sizes_norm[:, 1] = sizes_def[:, 1] / bbox_h * 2.0
 
     nets_norm = []
+    nets_macro_def = []
     for net in nets_macro:
+        nets_macro_def.append([
+            (idx, float(dx), float(dy)) for idx, dx, dy in net])
         nets_norm.append([(idx, dx / bbox_w * 2.0, dy / bbox_h * 2.0)
                           for idx, dx, dy in net])
 
-    # Build edge_index (star decomposition, bidirectional)
-    edges = []
-    for net in nets_norm:
-        if len(net) < 2:
+    component_sizes_norm = np.zeros_like(
+        component_sizes_def, dtype=np.float32)
+    component_sizes_norm[:, 0] = (
+        component_sizes_def[:, 0] / bbox_w * 2.0)
+    component_sizes_norm[:, 1] = (
+        component_sizes_def[:, 1] / bbox_h * 2.0)
+
+    # Flatten the complete netlist once. Candidate-specific pin coordinates
+    # can then be formed by vectorized orientation transforms without
+    # reparsing NETS for every one of the 5,000 training placements.
+    full_net_pin_component_indices = []
+    full_net_pin_offsets_def = []
+    full_net_pin_static_positions_def = []
+    full_net_ids = []
+    accepted_net_count = 0
+    for net in raw_nets:
+        entries = []
+        for component_name, pin_name in net:
+            if component_name in component_name_to_idx:
+                component_index = component_name_to_idx[component_name]
+                component = components[component_index]
+                width_def, height_def = component_sizes_def[component_index]
+                pin = lef_macros.get(
+                    component['type'], {}).get('pins', {}).get(pin_name)
+                if pin is None:
+                    local_x = width_def / 2.0
+                    local_y = height_def / 2.0
+                else:
+                    local_x = float(pin[0]) * def_units
+                    local_y = float(pin[1]) * def_units
+                entries.append((
+                    component_index,
+                    local_x - width_def / 2.0,
+                    local_y - height_def / 2.0,
+                    math.nan,
+                    math.nan,
+                ))
+            elif component_name == 'PIN' and pin_name in top_pins:
+                pin_x, pin_y = top_pins[pin_name]
+                entries.append((-1, 0.0, 0.0, pin_x, pin_y))
+        if len(entries) < 2:
             continue
-        src_idx = net[0][0]
-        for sink_idx, _, _ in net[1:]:
-            if src_idx != sink_idx:
-                edges.append((src_idx, sink_idx))
-                edges.append((sink_idx, src_idx))
+        for component_index, dx, dy, static_x, static_y in entries:
+            full_net_pin_component_indices.append(component_index)
+            full_net_pin_offsets_def.append((dx, dy))
+            full_net_pin_static_positions_def.append((static_x, static_y))
+            full_net_ids.append(accepted_net_count)
+        accepted_net_count += 1
 
-    if not edges:
+    # Build edge_index (clique expansion, bidirectional) with edge weights
+    # equal to the number of shared nets between each macro pair.
+    from collections import Counter
+    pair_counts = Counter()
+    for net in nets_norm:
+        idxs = list(set(pin[0] for pin in net))
+        for i in range(len(idxs)):
+            for j in range(i + 1, len(idxs)):
+                a, b = idxs[i], idxs[j]
+                pair_counts[(a, b)] += 1
+                pair_counts[(b, a)] += 1
+
+    if not pair_counts:
         for i in range(V - 1):
-            edges.extend([(i, i + 1), (i + 1, i)])
+            pair_counts[(i, i + 1)] = 1
+            pair_counts[(i + 1, i)] = 1
 
+    edges = list(pair_counts.keys())
+    edge_weights = np.array([pair_counts[e] for e in edges], dtype=np.float32)
     edge_index = np.array(edges, dtype=np.int64).T
 
     chip_size = np.array([die_area[k] / def_units for k in range(4)], dtype=np.float32)
@@ -271,6 +401,7 @@ def load_chipbench_circuit(data_dir: str, circuit_name: Optional[str] = None,
     return {
         'node_features': sizes_norm,
         'edge_index': edge_index,
+        'edge_weights': edge_weights,
         'positions': positions_norm,
         'nets': nets_norm,
         'n_components': V,
@@ -279,6 +410,7 @@ def load_chipbench_circuit(data_dir: str, circuit_name: Optional[str] = None,
         '_macro_names': [m['name'] for m in macros],
         '_macro_types': [m['type'] for m in macros],
         '_macro_orientations': [m['orient'] for m in macros],
+        '_macro_component_indices': np.arange(V, dtype=np.int32),
         '_pre_place_def': pre_place_path,
         '_def_units': def_units,
         '_die_area_def': die_area,
@@ -286,6 +418,247 @@ def load_chipbench_circuit(data_dir: str, circuit_name: Optional[str] = None,
         '_norm_bbox': norm_bbox,
         '_lef_macros': lef_macros,
         '_sizes_def': sizes_def,
+        '_macro_nets_def': nets_macro_def,
+        '_component_names': [
+            component['name'] for component in components],
+        '_component_types': [
+            component['type'] for component in components],
+        '_component_is_macro': np.array(
+            [True] * len(macros) + [False] * len(stdcells),
+            dtype=bool),
+        '_component_sizes_def': component_sizes_def,
+        '_component_sizes_norm': component_sizes_norm,
+        '_component_reference_positions_bl_def':
+            component_positions_bl_def,
+        '_component_reference_orientations': component_orientations,
+        '_full_net_pin_component_indices': np.asarray(
+            full_net_pin_component_indices, dtype=np.int32),
+        '_full_net_pin_offsets_def': np.asarray(
+            full_net_pin_offsets_def, dtype=np.float64).reshape(-1, 2),
+        '_full_net_pin_static_positions_def': np.asarray(
+            full_net_pin_static_positions_def,
+            dtype=np.float64).reshape(-1, 2),
+        '_full_net_ids': np.asarray(full_net_ids, dtype=np.int32),
+        '_full_net_count': accepted_net_count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Candidate placement parsing
+# ---------------------------------------------------------------------------
+
+_ORIENTATION_CODES = {
+    'N': 0,
+    'S': 1,
+    'FN': 2,
+    'FS': 3,
+    'W': 4,
+    'E': 5,
+    'FW': 6,
+    'FE': 7,
+}
+
+
+def _orientation_codes(orientations: List[str]) -> np.ndarray:
+    try:
+        return np.asarray(
+            [_ORIENTATION_CODES[item] for item in orientations],
+            dtype=np.int8)
+    except KeyError as exc:
+        raise ValueError(f'Unsupported DEF orientation: {exc.args[0]}') from exc
+
+
+def _oriented_sizes_def(
+        sizes_def: np.ndarray, orientation_codes: np.ndarray) -> np.ndarray:
+    """Return placed bounding-box sizes for DEF orientations."""
+    result = np.asarray(sizes_def, dtype=np.float64).copy()
+    rotated = orientation_codes >= 4
+    if np.any(rotated):
+        result[rotated] = result[rotated][:, ::-1]
+    return result
+
+
+def _transform_offsets_def(
+        offsets_def: np.ndarray, orientation_codes: np.ndarray) -> np.ndarray:
+    """Transform center-relative pin offsets for DEF orientations."""
+    offsets = np.asarray(offsets_def, dtype=np.float64)
+    codes = np.asarray(orientation_codes, dtype=np.int8)
+    if offsets.shape != (len(codes), 2):
+        raise ValueError(
+            f'Offset/orientation shape mismatch: {offsets.shape}, {codes.shape}')
+    x = offsets[:, 0]
+    y = offsets[:, 1]
+    result = np.empty_like(offsets)
+
+    transforms = {
+        0: (x, y),       # N: R0
+        1: (-x, -y),     # S: R180
+        2: (-x, y),      # FN: mirror Y
+        3: (x, -y),      # FS: mirror X
+        4: (-y, x),      # W: R90
+        5: (y, -x),      # E: R270
+        6: (y, x),       # FW: mirror X then R90
+        7: (-y, -x),     # FE: mirror Y then R90
+    }
+    for code, (tx, ty) in transforms.items():
+        mask = codes == code
+        result[mask, 0] = tx[mask]
+        result[mask, 1] = ty[mask]
+    if np.any((codes < 0) | (codes > 7)):
+        raise ValueError('Invalid orientation code')
+    return result
+
+
+def _read_def_component_section(def_path: str) -> str:
+    """Read only the COMPONENTS section, avoiding routed DEF tail data."""
+    lines = []
+    inside = False
+    with open(def_path, encoding='utf-8', errors='replace') as stream:
+        for line in stream:
+            if not inside:
+                if re.match(r'^\s*COMPONENTS\s+\d+\s*;', line):
+                    inside = True
+                continue
+            if re.match(r'^\s*END\s+COMPONENTS\b', line):
+                break
+            lines.append(line)
+    if not inside:
+        raise ValueError(f'Missing COMPONENTS section: {def_path}')
+    return ''.join(lines)
+
+
+def parse_placement_state(def_path: str, circuit_data: Dict) -> Dict:
+    """
+    Parse candidate-specific macro and standard-cell state from a DEF.
+
+    The returned macro tensors feed the graph branch, while the complete
+    component and full-net pin tensors feed the manuscript's mixed-size
+    five-channel spatial branch.
+    """
+    component_names = circuit_data['_component_names']
+    component_types = circuit_data['_component_types']
+    name_to_index = {
+        name: index for index, name in enumerate(component_names)}
+    component_count = len(component_names)
+    positions_bl_def = np.full(
+        (component_count, 2), np.nan, dtype=np.float64)
+    orientations = [None] * component_count
+    statuses = [None] * component_count
+    found = np.zeros(component_count, dtype=bool)
+
+    section = _read_def_component_section(def_path)
+    for block in re.split(r'(?:^|\n)\s*-\s+', section):
+        block = block.strip()
+        if not block:
+            continue
+        header = re.match(r'(\S+)\s+(\S+)', block)
+        placement = re.search(
+            r'\+\s+(PLACED|FIXED)\s+'
+            r'\(\s*(-?\d+)\s+(-?\d+)\s*\)\s+(\S+)',
+            block, re.DOTALL)
+        if not header or not placement:
+            continue
+        name, component_type = header.groups()
+        index = name_to_index.get(name)
+        if index is None:
+            raise ValueError(f'Unknown component in {def_path}: {name}')
+        if found[index]:
+            raise ValueError(f'Duplicate component in {def_path}: {name}')
+        if component_type != component_types[index]:
+            raise ValueError(
+                f'Component type mismatch for {name}: '
+                f'{component_type} != {component_types[index]}')
+        statuses[index] = placement.group(1)
+        positions_bl_def[index] = [
+            int(placement.group(2)), int(placement.group(3))]
+        orientations[index] = placement.group(4)
+        found[index] = True
+
+    if not np.all(found):
+        missing = [
+            component_names[index]
+            for index in np.flatnonzero(~found)[:10]]
+        raise ValueError(
+            f'Missing {int((~found).sum())} components in {def_path}: '
+            f'{missing}')
+
+    orientation_codes = _orientation_codes(orientations)
+    oriented_sizes_def = _oriented_sizes_def(
+        circuit_data['_component_sizes_def'], orientation_codes)
+    centers_def = positions_bl_def + oriented_sizes_def / 2.0
+
+    x_min, y_min, x_max, y_max = circuit_data['_norm_bbox']
+    bbox_w = x_max - x_min
+    bbox_h = y_max - y_min
+    component_positions = np.empty(
+        (component_count, 2), dtype=np.float32)
+    component_positions[:, 0] = (
+        2.0 * (centers_def[:, 0] - x_min) / bbox_w - 1.0)
+    component_positions[:, 1] = (
+        2.0 * (centers_def[:, 1] - y_min) / bbox_h - 1.0)
+    component_sizes = np.empty_like(
+        oriented_sizes_def, dtype=np.float32)
+    component_sizes[:, 0] = oriented_sizes_def[:, 0] / bbox_w * 2.0
+    component_sizes[:, 1] = oriented_sizes_def[:, 1] / bbox_h * 2.0
+
+    macro_indices = circuit_data['_macro_component_indices']
+    macro_positions = component_positions[macro_indices]
+    macro_sizes = component_sizes[macro_indices]
+
+    macro_nets = []
+    macro_orientation_codes = orientation_codes[macro_indices]
+    for net in circuit_data['_macro_nets_def']:
+        indices = np.asarray(
+            [entry[0] for entry in net], dtype=np.int32)
+        offsets = np.asarray(
+            [[entry[1], entry[2]] for entry in net],
+            dtype=np.float64)
+        transformed = _transform_offsets_def(
+            offsets, macro_orientation_codes[indices])
+        macro_nets.append([
+            (
+                int(index),
+                float(transformed[row, 0] / bbox_w * 2.0),
+                float(transformed[row, 1] / bbox_h * 2.0),
+            )
+            for row, index in enumerate(indices)
+        ])
+
+    pin_component_indices = circuit_data[
+        '_full_net_pin_component_indices']
+    pin_positions_def = circuit_data[
+        '_full_net_pin_static_positions_def'].copy()
+    component_pin_mask = pin_component_indices >= 0
+    if np.any(component_pin_mask):
+        indices = pin_component_indices[component_pin_mask]
+        offsets = circuit_data['_full_net_pin_offsets_def'][
+            component_pin_mask]
+        transformed = _transform_offsets_def(
+            offsets, orientation_codes[indices])
+        pin_positions_def[component_pin_mask] = (
+            centers_def[indices] + transformed)
+    if not np.isfinite(pin_positions_def).all():
+        raise ValueError(f'Non-finite full-net pin position in {def_path}')
+    pin_positions = np.empty_like(pin_positions_def, dtype=np.float32)
+    pin_positions[:, 0] = (
+        2.0 * (pin_positions_def[:, 0] - x_min) / bbox_w - 1.0)
+    pin_positions[:, 1] = (
+        2.0 * (pin_positions_def[:, 1] - y_min) / bbox_h - 1.0)
+
+    return {
+        'macro_positions': macro_positions,
+        'macro_sizes': macro_sizes,
+        'macro_nets': macro_nets,
+        'component_positions': component_positions,
+        'component_sizes': component_sizes,
+        'component_is_macro': circuit_data['_component_is_macro'],
+        'pin_positions': pin_positions,
+        'pin_net_ids': circuit_data['_full_net_ids'],
+        'net_count': circuit_data['_full_net_count'],
+        'component_orientations': orientations,
+        'component_statuses': statuses,
+        'macro_def_fixed_record_count': sum(
+            statuses[index] == 'FIXED' for index in macro_indices),
     }
 
 
@@ -373,5 +746,10 @@ def load_grt_json(json_path: str) -> dict:
                       m.get('timing__setup__tns', 0.0)),
         'Power': m.get('globalroute__power__total',
                        m.get('power__total', 0.0)),
-        'Area': 0.0,
+        # The manuscript defines Area as physical footprint, which is fixed by
+        # the floorplan within each circuit.  ChiPBench records this directly
+        # in its post-GRT metrics.
+        'Area': m.get('globalroute__design__core__area',
+                      m.get('globalroute__design__die__area',
+                            m.get('globalroute__design__instance__area', 0.0))),
     }

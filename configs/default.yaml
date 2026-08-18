@@ -15,14 +15,16 @@ training:
   epochs: 200
   learning_rate: 5.0e-4
   weight_decay: 1.0e-5
-  batch_size: 64
-  lambda_rank: 0.1
+  batch_size: 32
+  lambda_rank: 0.5
   scheduler: cosine
 
 # Data generation
 data:
   n_configs: 1000
-  n_target: 500
+  # Evaluate all sampled configurations; retain labels only after post-GRT.
+  n_target: 0
+  label_target: 500
   master_seed: 42
   grid_size: 64
 

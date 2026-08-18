@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+root="${KLAYOUT_CHIPBENCH_ROOT:-$HOME/opt/klayout-0.28.8}"
+openroad_root="${OPENROAD_CHIPBENCH_ROOT:-$HOME/opt/openroad-chipbench}"
+qt_lib="$openroad_root/apt-runtime/extract/usr/lib/x86_64-linux-gnu"
+runtime_lib="$root/runtime/usr/lib/x86_64-linux-gnu"
+runtime_ruby="$root/runtime/usr/lib/ruby/3.0.0"
+runtime_ruby_arch="$root/runtime/usr/lib/x86_64-linux-gnu/ruby/3.0.0"
+runtime_rubygems="$root/runtime/usr/share/rubygems-integration/all/lib"
+runtime_rubygems_versioned="$root/runtime/usr/share/rubygems-integration/3.0.0/lib"
+export LD_LIBRARY_PATH="$root/usr/lib/klayout:$runtime_lib:$qt_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export RUBYLIB="$runtime_ruby:$runtime_ruby_arch:$runtime_rubygems:$runtime_rubygems_versioned${RUBYLIB:+:$RUBYLIB}"
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"
+exec "$root/usr/bin/klayout" "$@"

@@ -11,6 +11,16 @@ import torch
 import torch.nn.functional as F
 
 
+MIXED_SIZE_SPATIAL_REPRESENTATION = 'complete_mixed_size_v1'
+MIXED_SIZE_SPATIAL_CHANNELS = (
+    'standard_cell_density',
+    'full_net_pin_concentration',
+    'macro_occupancy',
+    'full_net_rudy',
+    'full_net_bounding_box_density',
+)
+
+
 # ---------------------------------------------------------------------------
 # NumPy implementations (used during data preprocessing and training)
 # ---------------------------------------------------------------------------
@@ -94,6 +104,260 @@ def compute_spatial_grid(positions, sizes, nets, grid_size=64):
         if cmax > 0:
             grid[c] /= cmax
 
+    return grid
+
+
+def _rasterize_rectangle_overlap(positions, sizes, grid_size):
+    """Rasterize exact rectangle/bin overlap for an instance collection."""
+    grid = np.zeros((grid_size, grid_size), dtype=np.float32)
+    if len(positions) == 0:
+        return grid
+
+    positions = np.asarray(positions, dtype=np.float64)
+    sizes = np.asarray(sizes, dtype=np.float64)
+    left = np.maximum(positions[:, 0] - sizes[:, 0] / 2.0, -1.0)
+    right = np.minimum(positions[:, 0] + sizes[:, 0] / 2.0, 1.0)
+    bottom = np.maximum(positions[:, 1] - sizes[:, 1] / 2.0, -1.0)
+    top = np.minimum(positions[:, 1] + sizes[:, 1] / 2.0, 1.0)
+    valid = (right > left) & (top > bottom)
+    if not np.any(valid):
+        return grid
+    left, right = left[valid], right[valid]
+    bottom, top = bottom[valid], top[valid]
+
+    edges = np.linspace(-1.0, 1.0, grid_size + 1)
+    cell_width = 2.0 / grid_size
+    cell_area = cell_width ** 2
+    left_bin = np.clip(
+        np.floor((left + 1.0) / 2.0 * grid_size).astype(np.int64),
+        0, grid_size - 1)
+    right_bin = np.clip(
+        np.floor(
+            (np.nextafter(right, -np.inf) + 1.0)
+            / 2.0 * grid_size).astype(np.int64),
+        0, grid_size - 1)
+    bottom_bin = np.clip(
+        np.floor((bottom + 1.0) / 2.0 * grid_size).astype(np.int64),
+        0, grid_size - 1)
+    top_bin = np.clip(
+        np.floor(
+            (np.nextafter(top, -np.inf) + 1.0)
+            / 2.0 * grid_size).astype(np.int64),
+        0, grid_size - 1)
+
+    # Standard cells are normally much smaller than one 64x64 bin. Handle
+    # their at-most-2x2 overlaps as four vectorized scatter operations.
+    compact = (
+        (right_bin - left_bin <= 1)
+        & (top_bin - bottom_bin <= 1))
+    if np.any(compact):
+        lx, rx = left_bin[compact], right_bin[compact]
+        by, ty = bottom_bin[compact], top_bin[compact]
+        l, r = left[compact], right[compact]
+        b, t = bottom[compact], top[compact]
+        overlap_left = np.minimum(r, edges[lx + 1]) - l
+        overlap_right = np.where(
+            rx == lx, 0.0, r - np.maximum(l, edges[rx]))
+        overlap_bottom = np.minimum(t, edges[by + 1]) - b
+        overlap_top = np.where(
+            ty == by, 0.0, t - np.maximum(b, edges[ty]))
+        np.add.at(
+            grid, (by, lx),
+            overlap_bottom * overlap_left / cell_area)
+        np.add.at(
+            grid, (by, rx),
+            overlap_bottom * overlap_right / cell_area)
+        np.add.at(
+            grid, (ty, lx),
+            overlap_top * overlap_left / cell_area)
+        np.add.at(
+            grid, (ty, rx),
+            overlap_top * overlap_right / cell_area)
+
+    # This fallback keeps the function exact for unusually large non-macro
+    # cells without putting the common hundreds-of-thousands-cell path in a
+    # Python loop.
+    for row in np.flatnonzero(~compact):
+        xs = np.arange(left_bin[row], right_bin[row] + 1)
+        ys = np.arange(bottom_bin[row], top_bin[row] + 1)
+        x_overlap = np.maximum(
+            0.0,
+            np.minimum(right[row], edges[xs + 1])
+            - np.maximum(left[row], edges[xs]))
+        y_overlap = np.maximum(
+            0.0,
+            np.minimum(top[row], edges[ys + 1])
+            - np.maximum(bottom[row], edges[ys]))
+        grid[np.ix_(ys, xs)] += (
+            np.outer(y_overlap, x_overlap) / cell_area)
+    return grid
+
+
+def _rectangle_accumulate(
+        x_min, x_max, y_min, y_max, weights, grid_size):
+    """Accumulate weighted axis-aligned boxes with a 2D difference grid."""
+    if len(weights) == 0:
+        return np.zeros((grid_size, grid_size), dtype=np.float32)
+    x_min = np.clip(np.asarray(x_min, dtype=np.float64), -1.0, 1.0)
+    x_max = np.clip(np.asarray(x_max, dtype=np.float64), -1.0, 1.0)
+    y_min = np.clip(np.asarray(y_min, dtype=np.float64), -1.0, 1.0)
+    y_max = np.clip(np.asarray(y_max, dtype=np.float64), -1.0, 1.0)
+    weights = np.asarray(weights, dtype=np.float64)
+    valid = (x_max >= x_min) & (y_max >= y_min) & np.isfinite(weights)
+    if not np.any(valid):
+        return np.zeros((grid_size, grid_size), dtype=np.float32)
+    x_min, x_max = x_min[valid], x_max[valid]
+    y_min, y_max = y_min[valid], y_max[valid]
+    weights = weights[valid]
+    left = np.clip(
+        np.floor((x_min + 1.0) / 2.0 * grid_size).astype(np.int64),
+        0, grid_size - 1)
+    right = np.clip(
+        np.floor(
+            (np.nextafter(x_max, -np.inf) + 1.0)
+            / 2.0 * grid_size).astype(np.int64),
+        0, grid_size - 1)
+    bottom = np.clip(
+        np.floor((y_min + 1.0) / 2.0 * grid_size).astype(np.int64),
+        0, grid_size - 1)
+    top = np.clip(
+        np.floor(
+            (np.nextafter(y_max, -np.inf) + 1.0)
+            / 2.0 * grid_size).astype(np.int64),
+        0, grid_size - 1)
+    diff = np.zeros((grid_size + 1, grid_size + 1), dtype=np.float64)
+    np.add.at(diff, (bottom, left), weights)
+    np.add.at(diff, (top + 1, left), -weights)
+    np.add.at(diff, (bottom, right + 1), -weights)
+    np.add.at(diff, (top + 1, right + 1), weights)
+    return np.cumsum(
+        np.cumsum(diff, axis=0), axis=1)[:grid_size, :grid_size].astype(
+            np.float32)
+
+
+def compute_mixed_size_spatial_grid(placement, grid_size=64):
+    """
+    Compute the manuscript's five spatial channels from a complete DEF.
+
+    Unlike ``compute_spatial_grid`` (the differentiable macro-only path),
+    this production preprocessing function uses every standard-cell
+    rectangle and every accepted full-net pin from the candidate placement.
+    """
+    component_positions = np.asarray(
+        placement['component_positions'], dtype=np.float32)
+    component_sizes = np.asarray(
+        placement['component_sizes'], dtype=np.float32)
+    macro_mask = np.asarray(
+        placement['component_is_macro'], dtype=bool)
+    pin_positions = np.asarray(
+        placement['pin_positions'], dtype=np.float32)
+    pin_net_ids = np.asarray(
+        placement['pin_net_ids'], dtype=np.int32)
+    net_count = int(placement['net_count'])
+
+    if (
+        component_positions.shape != component_sizes.shape
+        or component_positions.ndim != 2
+        or component_positions.shape[1] != 2
+        or macro_mask.shape != (len(component_positions),)
+        or pin_positions.shape != (len(pin_net_ids), 2)
+        or net_count < 0
+        or (len(pin_net_ids)
+            and (pin_net_ids.min() < 0 or pin_net_ids.max() >= net_count))
+    ):
+        raise ValueError('Invalid mixed-size placement tensor shapes')
+    if not (
+        np.isfinite(component_positions).all()
+        and np.isfinite(component_sizes).all()
+        and np.isfinite(pin_positions).all()
+        and np.all(component_sizes > 0)
+    ):
+        raise ValueError('Non-finite or nonpositive mixed-size placement')
+
+    grid = np.zeros((5, grid_size, grid_size), dtype=np.float32)
+
+    # Ch 0: exact standard-cell rectangle overlap divided by bin capacity.
+    standard_mask = ~macro_mask
+    grid[0] = _rasterize_rectangle_overlap(
+        component_positions[standard_mask],
+        component_sizes[standard_mask],
+        grid_size)
+
+    # Ch 2: discrete macro occupancy.
+    macro_positions = component_positions[macro_mask]
+    macro_sizes = component_sizes[macro_mask]
+    for position, size in zip(macro_positions, macro_sizes):
+        left = int(np.clip(
+            np.floor(
+                (position[0] - size[0] / 2.0 + 1.0)
+                / 2.0 * grid_size),
+            0, grid_size - 1))
+        right = int(np.clip(
+            np.floor(
+                (np.nextafter(
+                    position[0] + size[0] / 2.0, -np.inf) + 1.0)
+                / 2.0 * grid_size),
+            0, grid_size - 1))
+        bottom = int(np.clip(
+            np.floor(
+                (position[1] - size[1] / 2.0 + 1.0)
+                / 2.0 * grid_size),
+            0, grid_size - 1))
+        top = int(np.clip(
+            np.floor(
+                (np.nextafter(
+                    position[1] + size[1] / 2.0, -np.inf) + 1.0)
+                / 2.0 * grid_size),
+            0, grid_size - 1))
+        grid[2, bottom:top + 1, left:right + 1] = 1.0
+
+    # Ch 1: full-net pin concentration.
+    if len(pin_positions):
+        pin_x = np.clip(
+            np.floor(
+                (pin_positions[:, 0] + 1.0)
+                / 2.0 * grid_size).astype(np.int64),
+            0, grid_size - 1)
+        pin_y = np.clip(
+            np.floor(
+                (pin_positions[:, 1] + 1.0)
+                / 2.0 * grid_size).astype(np.int64),
+            0, grid_size - 1)
+        np.add.at(grid[1], (pin_y, pin_x), 1.0)
+
+    # Ch 3 and 4: full-net RUDY demand and bounding-box density.
+    if net_count and len(pin_net_ids):
+        counts = np.bincount(pin_net_ids, minlength=net_count)
+        x_min = np.full(net_count, np.inf, dtype=np.float64)
+        x_max = np.full(net_count, -np.inf, dtype=np.float64)
+        y_min = np.full(net_count, np.inf, dtype=np.float64)
+        y_max = np.full(net_count, -np.inf, dtype=np.float64)
+        np.minimum.at(x_min, pin_net_ids, pin_positions[:, 0])
+        np.maximum.at(x_max, pin_net_ids, pin_positions[:, 0])
+        np.minimum.at(y_min, pin_net_ids, pin_positions[:, 1])
+        np.maximum.at(y_max, pin_net_ids, pin_positions[:, 1])
+        valid_nets = (
+            (counts >= 2)
+            & np.isfinite(x_min) & np.isfinite(x_max)
+            & np.isfinite(y_min) & np.isfinite(y_max))
+        x_min, x_max = x_min[valid_nets], x_max[valid_nets]
+        y_min, y_max = y_min[valid_nets], y_max[valid_nets]
+        widths = np.maximum(x_max - x_min, 1e-6)
+        heights = np.maximum(y_max - y_min, 1e-6)
+        grid[3] = _rectangle_accumulate(
+            x_min, x_max, y_min, y_max,
+            1.0 / (widths * heights), grid_size)
+        grid[4] = _rectangle_accumulate(
+            x_min, x_max, y_min, y_max,
+            np.ones(len(x_min), dtype=np.float64), grid_size)
+
+    for channel in range(5):
+        # Difference-grid cancellation can leave sub-ulp negative residue.
+        np.maximum(grid[channel], 0.0, out=grid[channel])
+        maximum = float(grid[channel].max())
+        if maximum > 0:
+            grid[channel] /= maximum
+        np.minimum(grid[channel], 1.0, out=grid[channel])
     return grid
 
 

@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+output_root=${1:-$HOME/experiments/ppaplace/reproduction/training_data}
+circuit=${2:-}
+target=${3:-500}
+poll_seconds=${4:-30}
+
+if [[ -z "$circuit" ]] || ! [[ "$circuit" =~ ^[A-Za-z0-9_]+$ ]]; then
+    echo "Circuit must contain only letters, digits, and underscores." >&2
+    exit 2
+fi
+if ! [[ "$target" =~ ^[1-9][0-9]*$ ]] ||
+   ! [[ "$poll_seconds" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Target and poll interval must be positive integers." >&2
+    exit 2
+fi
+
+output_root=$(realpath "$output_root")
+circuit_dir="$output_root/$circuit"
+state_dir="$output_root/.state"
+if [[ ! -d "$circuit_dir/grt_jsons" ]] ||
+   [[ ! -d "$circuit_dir/label_queue" ]] ||
+   [[ ! -d "$state_dir" ]]; then
+    echo "Training circuit directory is incomplete: $circuit_dir" >&2
+    exit 2
+fi
+
+lock_file="$state_dir/$circuit.target_tail_monitor.lock"
+exec 9>"$lock_file"
+if ! flock -n 9; then
+    echo "Target-tail monitor is already running for $circuit." >&2
+    exit 3
+fi
+
+stopped_xargs=
+resume_scheduler() {
+    if [[ -n "$stopped_xargs" ]] &&
+       kill -0 "$stopped_xargs" 2>/dev/null; then
+        local state
+        state=$(ps -o stat= -p "$stopped_xargs" 2>/dev/null |
+            tr -d '[:space:]')
+        if [[ "$state" == T* ]]; then
+            kill -CONT "$stopped_xargs" 2>/dev/null || true
+        fi
+    fi
+}
+trap resume_scheduler EXIT
+trap 'exit 0' INT TERM
+
+log_event() {
+    printf '%s circuit=%s %s\n' "$(date -u +%FT%TZ)" "$circuit" "$*"
+}
+
+published_count() {
+    find "$circuit_dir/grt_jsons" -maxdepth 1 -type f \
+        -name 'cfg_*_final_grt.json' -printf '.' | wc -c
+}
+
+sealed_complete() {
+    python3 - "$circuit_dir" "$target" <<'PY' >/dev/null 2>&1
+import glob
+import json
+import os
+import sys
+
+root = sys.argv[1]
+target = int(sys.argv[2])
+try:
+    with open(os.path.join(root, 'selected_manifest.json'),
+              encoding='utf-8') as stream:
+        manifest = json.load(stream)
+except (OSError, ValueError):
+    raise SystemExit(1)
+raise SystemExit(0 if (
+    manifest.get('status') == 'sealed'
+    and manifest.get('selection_sealed') is True
+    and manifest.get('target') == target
+    and manifest.get('selected_count') == target
+    and len(manifest.get('samples', [])) == target
+    and len(glob.glob(os.path.join(root, 'cfg_*_final.def'))) == target
+    and len(glob.glob(os.path.join(
+        root, 'grt_jsons', 'cfg_*_final_grt.json'))) == target
+) else 1)
+PY
+}
+
+active_grt_pid() {
+    local marker="$circuit_dir/label_batch_active.json"
+    local pattern supervisor_pid pid ppid
+    local matches=()
+    [[ -s "$marker" ]] || return 1
+    supervisor_pid=$(python3 - "$marker" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding='utf-8') as stream:
+    value = json.load(stream)
+pid = value.get('supervisor_pid')
+if not isinstance(pid, int) or pid <= 0 or value.get('status') != 'active':
+    raise SystemExit(1)
+print(pid)
+PY
+)
+    pattern="scripts/grt_eval.sh $circuit $circuit_dir/label_queue $circuit_dir/grt_jsons"
+    while read -r pid; do
+        [[ -n "$pid" ]] || continue
+        ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+        [[ "$ppid" == "$supervisor_pid" ]] && matches+=("$pid")
+    done < <(pgrep -f "$pattern" || true)
+    [[ ${#matches[@]} -eq 1 ]] || return 1
+    printf '%s\n' "${matches[0]}"
+}
+
+while true; do
+    if sealed_complete; then
+        log_event "sealed target=$target"
+        exit 0
+    fi
+
+    count=$(published_count)
+    if (( count < target )); then
+        sleep "$poll_seconds" 9>&-
+        continue
+    fi
+
+    grt_pid=$(active_grt_pid || true)
+    if [[ -z "$grt_pid" ]]; then
+        # The supervisor may be between batch completion and deterministic
+        # selection. Do not interfere; wait for its atomic sealed manifest.
+        sleep "$poll_seconds" 9>&-
+        continue
+    fi
+
+    mapfile -t xargs_pids < <(pgrep -P "$grt_pid" -x xargs || true)
+    if [[ ${#xargs_pids[@]} -ne 1 ]]; then
+        log_event "deferred target=$target count=$count reason=xargs_not_unique"
+        sleep "$poll_seconds" 9>&-
+        continue
+    fi
+    xargs_pid=${xargs_pids[0]}
+    xargs_parent=$(ps -o ppid= -p "$xargs_pid" | tr -d '[:space:]')
+    if [[ "$xargs_parent" != "$grt_pid" ]]; then
+        log_event "deferred target=$target count=$count reason=parent_changed"
+        sleep "$poll_seconds" 9>&-
+        continue
+    fi
+
+    kill -STOP "$xargs_pid"
+    stopped_xargs=$xargs_pid
+    log_event "scheduler_frozen target=$target count=$count grt_pid=$grt_pid xargs_pid=$xargs_pid"
+
+    # A stopped xargs retains completed children as zombies. Treat zombies as
+    # finished, but let every non-zombie worker reach an atomic success or its
+    # normal stage timeout before ending the redundant tail.
+    while kill -0 "$xargs_pid" 2>/dev/null; do
+        active_workers=0
+        while read -r child_pid; do
+            [[ -n "$child_pid" ]] || continue
+            child_state=$(ps -o stat= -p "$child_pid" 2>/dev/null |
+                tr -d '[:space:]')
+            [[ -z "$child_state" || "$child_state" == Z* ]] ||
+                active_workers=$((active_workers + 1))
+        done < <(pgrep -P "$xargs_pid" || true)
+        (( active_workers == 0 )) && break
+        sleep "$poll_seconds" 9>&-
+    done
+
+    if kill -0 "$xargs_pid" 2>/dev/null; then
+        kill -TERM "$xargs_pid"
+        kill -CONT "$xargs_pid"
+    fi
+    stopped_xargs=
+
+    # xargs receives the pending TERM immediately after CONT. Refuse to use
+    # SIGKILL; if it does not exit, leave it runnable and surface the failure.
+    for _ in $(seq 1 60); do
+        kill -0 "$xargs_pid" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$xargs_pid" 2>/dev/null; then
+        log_event "scheduler_exit_timeout xargs_pid=$xargs_pid"
+        exit 1
+    fi
+    log_event "scheduler_released_for_selection target=$target final_pool=$(published_count)"
+done

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=${PPAPLACE_ROOT:-$HOME/Code/PPAPlace}
+output_root=${1:-$HOME/experiments/ppaplace/reproduction/training_data}
+state_dir="$output_root/.state"
+circuits=(bp_fe bp_be12 isa_npu bp_multi or1200)
+mkdir -p "$state_dir"
+
+pid_file="$state_dir/content_integrity_backfill.pid"
+lock_file="$state_dir/content_integrity_backfill.lock"
+if [[ -s "$pid_file" ]]; then
+    old_pid=$(<"$pid_file")
+    if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null &&
+       tr '\0' ' ' <"/proc/$old_pid/cmdline" |
+           grep -q 'run-content-integrity-backfill'; then
+        echo "Content-integrity backfill is already running: PID $old_pid" >&2
+        exit 3
+    fi
+fi
+exec 9>"$lock_file"
+if ! flock -n 9; then
+    echo "Content-integrity backfill lock is already held." >&2
+    exit 3
+fi
+printf '%s\n' "$$" >"$pid_file"
+cleanup() {
+    [[ -f "$pid_file" ]] || return 0
+    [[ $(<"$pid_file") == "$$" ]] && rm -f "$pid_file"
+}
+trap cleanup EXIT
+
+for circuit in "${circuits[@]}"; do
+    circuit_dir="$output_root/$circuit"
+    report="$circuit_dir/diversity_report.json"
+    if [[ -f "$report" ]] && python3 - "$report" <<'PY'
+import json
+import sys
+report = json.load(open(sys.argv[1], encoding='utf-8'))
+checks = report.get('content_integrity_checks', {})
+raise SystemExit(0 if (
+    report.get('passed') is True
+    and report.get('checked_files') == 1000
+    and report.get('fixed_coordinate_macro_count') == 0
+    and checks
+    and all(checks.values())
+    and all(
+        isinstance(row.get('macro_positions_xy'), dict)
+        and len(row['macro_positions_xy']) == row.get('macro_count')
+        for row in report.get('samples', []))
+) else 1)
+PY
+    then
+        echo "[$circuit] exact content-integrity report already passes"
+        continue
+    fi
+
+    if [[ ! -f "$state_dir/$circuit.done" ]]; then
+        echo "[$circuit] generation is not complete; skip backfill"
+        continue
+    fi
+    retained_count=$(
+        find "$circuit_dir" -maxdepth 1 -type f \
+            \( -name 'cfg_*_final.def' -o -name 'cfg_*_final.def.zst' \) |
+            wc -l)
+    if [[ "$retained_count" -ne 1000 ]]; then
+        echo "[$circuit] expected 1000 candidate DEFs, found $retained_count" >&2
+        exit 1
+    fi
+
+    echo "[$circuit] running exact 1000-DEF content-integrity audit"
+    temporary="$circuit_dir/.diversity_report.content_integrity.json"
+    archive_args=()
+    if [[ -f "$circuit_dir/candidate_archive_manifest.json" ]] && \
+       [[ $(find "$circuit_dir" -maxdepth 1 -type f \
+            -name 'cfg_*_final.def.zst' | wc -l) -eq 1000 ]]; then
+        archive_args=(--trust_validated_archives)
+    fi
+    nice -n 15 ionice -c2 -n7 \
+        "${CONDA_EXE:-$HOME/miniconda3/bin/conda}" run --no-capture-output \
+        -n dreamplace python "$repo/scripts/verify_placement_diversity.py" \
+        --circuit_dir "$circuit_dir" \
+        --benchmark_dir \
+        "${CHIPBENCH_DATASET_ROOT:-$HOME/opt/ChiPBench/dataset/data}/$circuit" \
+        --max_files 0 --parse_jobs 4 "${archive_args[@]}" \
+        --output "$temporary"
+    mv "$temporary" "$report"
+    cp "$report" "$state_dir/$circuit.diversity_done"
+    cp "$report" "$state_dir/$circuit.content_integrity_done"
+    echo "[$circuit] exact content-integrity audit passed"
+done
+
+echo "Content-integrity backfill complete."

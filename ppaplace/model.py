@@ -24,11 +24,12 @@ class GATLayer(nn.Module):
         self.dropout = nn.Dropout(dropout)
         self.norm = nn.LayerNorm(out_dim)
 
-    def forward(self, h, edge_index):
+    def forward(self, h, edge_index, edge_weight=None):
         """
         Args:
             h: (N, in_dim) node features.
             edge_index: (2, E) source -> target edges.
+            edge_weight: (E,) optional edge weights (e.g. shared net count).
         Returns:
             (N, out_dim) updated features.
         """
@@ -41,6 +42,10 @@ class GATLayer(nn.Module):
         e_src = (h_heads[src] * self.a_src).sum(dim=-1)
         e_dst = (h_heads[dst] * self.a_dst).sum(dim=-1)
         e = self.leaky_relu(e_src + e_dst)
+
+        # Scale attention logits by edge weight (number of shared nets).
+        if edge_weight is not None:
+            e = e + edge_weight.unsqueeze(-1).log()
 
         e_max = torch.zeros(N, self.n_heads, device=h.device)
         e_max.scatter_reduce_(
@@ -105,12 +110,13 @@ class PPAPredictor(nn.Module):
             nn.Linear(embed_dim, 4),
         )
 
-    def forward(self, node_features, edge_index, spatial_grid):
+    def forward(self, node_features, edge_index, spatial_grid, edge_weight=None):
         """
         Args:
             node_features: (B, N, 8) or (N, 8).
             edge_index: (2, E).
             spatial_grid: (B, 5, 64, 64) or (5, 64, 64).
+            edge_weight: (E,) optional edge weights.
         Returns:
             (B, 4) predictions [WNS, TNS, Power, Area].
         """
@@ -125,7 +131,7 @@ class PPAPredictor(nn.Module):
         for b in range(B):
             h = self.node_encoder(node_features[b])
             for gat in self.gat_layers:
-                h = self.gat_act(gat(h, edge_index))
+                h = self.gat_act(gat(h, edge_index, edge_weight))
             graph_embeds.append(h.mean(dim=0))
         e_g = self.graph_proj(torch.stack(graph_embeds))
 

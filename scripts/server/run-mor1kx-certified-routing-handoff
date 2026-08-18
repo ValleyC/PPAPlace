@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# Promote and route MOR1KX only after the recovery's immutable exact-20 gate.
+
+set -euo pipefail
+
+reproduction_root=${1:-"$HOME/experiments/ppaplace/reproduction"}
+repo_root=${PPAPLACE_ROOT:-"$HOME/Code/PPAPlace"}
+fidelity_root="$reproduction_root/label_fidelity"
+snapshot_root="$fidelity_root/audit_snapshots"
+screens_root="$fidelity_root/screens"
+raw_root="$fidelity_root/raw"
+state_dir="$reproduction_root/.state"
+poll_seconds=${MOR1KX_HANDOFF_POLL_SECONDS:-300}
+minimum_available_kb=${MOR1KX_ROUTE_MIN_AVAILABLE_KB:-25165824}
+promotion_certificate="$snapshot_root/operator_mor1kx_exact20_production_promotion.json"
+
+for value in "$poll_seconds" "$minimum_available_kb"; do
+    if ! [[ "$value" =~ ^[0-9]+$ ]] || (( value == 0 )); then
+        echo "MOR1KX handoff poll and memory gates must be positive integers" >&2
+        exit 2
+    fi
+done
+
+mkdir -p "$state_dir" "$snapshot_root" "$screens_root"
+exec 8>"$state_dir/mor1kx_certified_routing_handoff.lock"
+if ! flock -n 8; then
+    echo "MOR1KX certified routing handoff is already supervised"
+    exit 0
+fi
+
+promote_certified_screen() {
+    python3 - "$snapshot_root" "$screens_root" \
+        "$promotion_certificate" <<'PY'
+import datetime
+import glob
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+import uuid
+
+snapshot_root = Path(sys.argv[1])
+screens_root = Path(sys.argv[2])
+certificate_path = Path(sys.argv[3])
+destination = screens_root / 'mor1kx_production20'
+expected = [
+    ('wt_default', ['PPAPLACE_MACRO_HALO=15']),
+    ('wt_wl_1', ['RTLMP_WIRELENGTH_WT=1', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_wl_3', ['RTLMP_WIRELENGTH_WT=3', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_wl_30', ['RTLMP_WIRELENGTH_WT=30', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_wl_300', ['RTLMP_WIRELENGTH_WT=300', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_wl_lo', ['RTLMP_WIRELENGTH_WT=10', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_wl_hi', ['RTLMP_WIRELENGTH_WT=1000', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_bound_hi', ['RTLMP_BOUNDARY_WT=200', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_bound_lo', ['RTLMP_BOUNDARY_WT=5', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_outline_hi', ['RTLMP_OUTLINE_WT=1000', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_outline_lo', ['RTLMP_OUTLINE_WT=30', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_dead_hi', ['RTLMP_DEAD_SPACE=0.80', 'RTLMP_BOUNDARY_WT=30',
+                    'PPAPLACE_MACRO_HALO=15']),
+    ('wt_dead_lo', ['RTLMP_DEAD_SPACE=0.01', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_area_wl', ['RTLMP_AREA_WT=1', 'RTLMP_WIRELENGTH_WT=1000',
+                    'PPAPLACE_MACRO_HALO=15']),
+    ('wt_wl_bound', ['RTLMP_BOUNDARY_WT=20', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_compact', ['RTLMP_BOUNDARY_WT=50', 'RTLMP_WIRELENGTH_WT=200',
+                    'PPAPLACE_MACRO_HALO=15']),
+    ('wt_spread', ['RTLMP_BOUNDARY_WT=100', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_wl_notch', ['RTLMP_WIRELENGTH_WT=1000', 'RTLMP_NOTCH_WT=100',
+                     'RTLMP_OUTLINE_WT=300', 'PPAPLACE_MACRO_HALO=15']),
+    ('wt_bound_outline', ['RTLMP_OUTLINE_WT=300',
+                          'PPAPLACE_MACRO_HALO=15']),
+    ('wt_all_lo', ['RTLMP_DEAD_SPACE=0.50', 'RTLMP_OUTLINE_WT=30',
+                   'PPAPLACE_MACRO_HALO=15']),
+]
+expected_names = [name for name, _ in expected]
+expected_args = dict(expected)
+member_names = ['screen_manifest.json'] + [
+    name + suffix
+    for name in expected_names
+    for suffix in ('.args', '.def', '.floorplan.log')
+]
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load(path):
+    with open(path, encoding='utf-8') as stream:
+        return json.load(stream)
+
+
+def validate_candidate(path):
+    if (
+        not path.is_file() or path.is_symlink()
+        or stat.S_IMODE(path.stat().st_mode) != 0o444
+    ):
+        raise ValueError('operator manifest is not immutable')
+    report = load(path)
+    checks = report.get('checks', {})
+    if not (
+        report.get('passed') is True
+        and report.get('circuit') == 'mor1kx'
+        and report.get('configs') == expected_names
+        and checks and all(value is True for value in checks.values())
+    ):
+        raise ValueError('operator manifest exact-20 checks failed')
+    snapshot_dir = Path(report.get('snapshot_dir', ''))
+    if (
+        snapshot_dir != path.parent or snapshot_dir.is_symlink()
+        or not snapshot_dir.is_dir()
+        or stat.S_IMODE(snapshot_dir.stat().st_mode) != 0o555
+    ):
+        raise ValueError('operator snapshot directory is not immutable')
+    screen_record = report.get('screen_manifest', {})
+    screen_path = snapshot_dir / 'screen_manifest.json'
+    if not (
+        screen_record.get('final_exact20_style_gate_passed') is True
+        and screen_record.get('summarizer_exit_code') == 0
+        and screen_path.is_file() and not screen_path.is_symlink()
+        and stat.S_IMODE(screen_path.stat().st_mode) == 0o444
+        and screen_record.get('sha256') == sha256(screen_path)
+        and screen_record.get('bytes') == screen_path.stat().st_size
+    ):
+        raise ValueError('certified screen-manifest identity failed')
+    screen = load(screen_path)
+    rows = screen.get('candidates', [])
+    observed = {row.get('config'): row.get('make_args') for row in rows}
+    if not (
+        screen.get('passed') is True
+        and screen.get('candidate_count') == 20
+        and screen.get('unique_macro_placement_count') == 20
+        and screen.get('unique_macro_position_count') == 20
+        and screen.get('fixed_coordinate_macro_count') == 0
+        and screen.get('tolerant_fixed_coordinate_macro_count') == 0
+        and screen.get('all_floorplan_logs_clean') is True
+        and screen.get('floorplan_error_configuration_count') == 0
+        and screen.get('individual_macro_mobility_passed') is True
+        and observed == expected_args
+    ):
+        raise ValueError('screen exact arguments or mobility checks failed')
+    signatures = report.get('source_signatures', {})
+    signature_by_name = {Path(name).name: value
+                         for name, value in signatures.items()}
+    hardlinks = report.get('source_snapshot_hardlinks', {})
+    if set(signature_by_name) != set(member_names[1:]):
+        raise ValueError('snapshot source-signature inventory is not exact')
+    if set(hardlinks) != set(member_names[1:]) or not all(hardlinks.values()):
+        raise ValueError('snapshot source hard-link proof failed')
+    for name in member_names:
+        member = snapshot_dir / name
+        if (
+            not member.is_file() or member.is_symlink()
+            or stat.S_IMODE(member.stat().st_mode) != 0o444
+        ):
+            raise ValueError(f'non-immutable snapshot member: {name}')
+        if name != 'screen_manifest.json':
+            metadata = signature_by_name[name]
+            if (
+                metadata.get('sha256') != sha256(member)
+                or metadata.get('bytes') != member.stat().st_size
+            ):
+                raise ValueError(f'snapshot member identity failed: {name}')
+    return report, snapshot_dir
+
+
+patterns = (
+    'operator_mor1kx_*collision*halo15*exact20*/operator_manifest.json',
+    'operator_mor1kx_*halo15*b200*exact20*/operator_manifest.json',
+    'operator_mor1kx_*halo15*boundary200*exact20*/operator_manifest.json',
+)
+candidates = sorted({
+    Path(item)
+    for pattern in patterns
+    for item in glob.glob(str(snapshot_root / pattern))
+}, key=lambda item: item.name, reverse=True)
+if not candidates:
+    raise SystemExit(3)
+errors = []
+selected = None
+for candidate in candidates:
+    try:
+        selected = (candidate, *validate_candidate(candidate))
+        break
+    except Exception as exc:
+        errors.append(f'{candidate}: {type(exc).__name__}: {exc}')
+if selected is None:
+    raise SystemExit('\n'.join(errors))
+operator_path, operator_report, snapshot_dir = selected
+
+
+def validate_destination():
+    if (
+        not destination.is_dir() or destination.is_symlink()
+        or stat.S_IMODE(destination.stat().st_mode) != 0o555
+    ):
+        raise ValueError('production screen directory is not immutable')
+    actual = sorted(path.name for path in destination.iterdir())
+    if actual != sorted(member_names):
+        raise ValueError('production screen inventory is not exact')
+    for name in member_names:
+        source = snapshot_dir / name
+        promoted = destination / name
+        if (
+            not promoted.is_file() or promoted.is_symlink()
+            or stat.S_IMODE(promoted.stat().st_mode) != 0o444
+            or promoted.stat().st_ino != source.stat().st_ino
+            or promoted.stat().st_dev != source.stat().st_dev
+            or sha256(promoted) != sha256(source)
+        ):
+            raise ValueError(f'production member mismatch: {name}')
+
+
+if destination.exists():
+    validate_destination()
+else:
+    temporary = screens_root / (
+        f'.{destination.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}')
+    temporary.mkdir(mode=0o755)
+    try:
+        for name in member_names:
+            os.link(snapshot_dir / name, temporary / name)
+        os.chmod(temporary, 0o555)
+        os.replace(temporary, destination)
+    except Exception:
+        if temporary.exists():
+            os.chmod(temporary, 0o755)
+            shutil.rmtree(temporary)
+        raise
+    validate_destination()
+
+members = []
+for name in member_names:
+    path = destination / name
+    members.append({
+        'path': name,
+        'bytes': path.stat().st_size,
+        'sha256': sha256(path),
+        'mode': oct(stat.S_IMODE(path.stat().st_mode)),
+        'hardlinked_to_certificate_snapshot': True,
+    })
+promotion = {
+    'schema_version': 1,
+    'scope': 'immutable MOR1KX exact-20 certificate to production-screen promotion',
+    'generated_at_utc': datetime.datetime.now(
+        datetime.timezone.utc).isoformat(),
+    'operator_manifest': str(operator_path),
+    'operator_manifest_sha256': sha256(operator_path),
+    'operator_screen_manifest_sha256': sha256(
+        snapshot_dir / 'screen_manifest.json'),
+    'production_screen': str(destination),
+    'production_screen_manifest_sha256': sha256(
+        destination / 'screen_manifest.json'),
+    'expected_configs': expected_names,
+    'expected_make_args': expected_args,
+    'member_count': len(members),
+    'members': members,
+    'all_members_hardlinked_to_certificate_snapshot': True,
+    'passed': True,
+}
+if certificate_path.exists():
+    existing = load(certificate_path)
+    for key in (
+        'operator_manifest_sha256', 'operator_screen_manifest_sha256',
+        'production_screen_manifest_sha256', 'expected_configs',
+        'expected_make_args', 'member_count',
+        'all_members_hardlinked_to_certificate_snapshot', 'passed',
+    ):
+        if existing.get(key) != promotion.get(key):
+            raise ValueError(f'existing promotion certificate mismatch: {key}')
+else:
+    temporary = Path(str(certificate_path) + f'.tmp.{os.getpid()}')
+    with open(temporary, 'w', encoding='utf-8') as stream:
+        json.dump(promotion, stream, indent=2, sort_keys=True)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(temporary, 0o444)
+    os.replace(temporary, certificate_path)
+print(json.dumps({
+    'operator_manifest': str(operator_path),
+    'operator_manifest_sha256': sha256(operator_path),
+    'production_screen': str(destination),
+    'promotion_certificate': str(certificate_path),
+    'promotion_certificate_sha256': sha256(certificate_path),
+    'member_count': len(members),
+    'passed': True,
+}, sort_keys=True))
+PY
+}
+
+while :; do
+    set +e
+    promotion_output=$(promote_certified_screen)
+    promotion_status=$?
+    set -e
+    if (( promotion_status == 0 )); then
+        printf '%s\n' "$promotion_output"
+        break
+    fi
+    if (( promotion_status != 3 )); then
+        echo "MOR1KX exact-20 promotion verification failed" >&2
+        exit "$promotion_status"
+    fi
+    printf 'waiting_for_exact20_certificate=%s\n' \
+        "$(date --iso-8601=seconds)"
+    sleep "$poll_seconds"
+done
+
+while :; do
+    available_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    printf 'route_gate_check=%s available_kb=%s required_kb=%s\n' \
+        "$(date --iso-8601=seconds)" "$available_kb" \
+        "$minimum_available_kb"
+    if [[ "$available_kb" =~ ^[0-9]+$ ]] &&
+       (( available_kb >= minimum_available_kb )); then
+        break
+    fi
+    sleep 60
+done
+
+if pgrep -f "scripts/label_fidelity.sh mor1kx $raw_root" >/dev/null; then
+    echo "MOR1KX routed fidelity workflow is already active"
+    exit 0
+fi
+
+export PPAPLACE_ROOT="$repo_root"
+export MAX_PARALLEL=${MAX_PARALLEL:-2}
+export NUM_CORES=${NUM_CORES:-4}
+exec nice -n 15 ionice -c3 bash "$repo_root/scripts/label_fidelity.sh" \
+    mor1kx "$raw_root" "$MAX_PARALLEL" "$NUM_CORES"

@@ -13,7 +13,6 @@ Usage:
 
 import os
 import sys
-import re
 import argparse
 import numpy as np
 import torch
@@ -23,47 +22,24 @@ from scipy import stats
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from ppaplace.model import PPAPredictor
-from ppaplace.data import load_chipbench_circuit, load_grt_json
-from ppaplace.features import compute_spatial_grid, compute_node_features
+from ppaplace.data import (
+    load_chipbench_circuit,
+    load_grt_json,
+    parse_placement_state,
+)
+from ppaplace.features import (
+    compute_mixed_size_spatial_grid,
+    compute_node_features,
+)
 
 
 def parse_macro_positions(def_path, circuit_data):
     """Extract normalized macro positions from a DEF file."""
-    with open(def_path, 'r') as f:
-        text = f.read()
-
-    macro_names = circuit_data['_macro_names']
-    sizes_def = circuit_data['_sizes_def']
-    norm_bbox = circuit_data['_norm_bbox']
-    V = len(macro_names)
-    name_to_idx = {name: i for i, name in enumerate(macro_names)}
-
-    comp_match = re.search(r'COMPONENTS\s+\d+\s*;(.*?)END COMPONENTS', text, re.DOTALL)
-    if not comp_match:
+    try:
+        return parse_placement_state(
+            def_path, circuit_data)['macro_positions']
+    except (OSError, ValueError):
         return None
-
-    pattern = re.compile(
-        r'-\s+(\S+)\s+(\S+)\s+\+\s+(PLACED|FIXED)\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)\s+(\S+)\s*;'
-    )
-
-    positions_bl = np.zeros((V, 2), dtype=np.float64)
-    found = set()
-    for match in pattern.finditer(comp_match.group(1)):
-        inst_name = match.group(1)
-        if inst_name in name_to_idx:
-            idx = name_to_idx[inst_name]
-            positions_bl[idx] = [int(match.group(4)), int(match.group(5))]
-            found.add(idx)
-
-    if len(found) < V:
-        return None
-
-    positions_center = positions_bl + sizes_def / 2
-    x_min, y_min, x_max, y_max = norm_bbox
-    positions_norm = np.zeros((V, 2), dtype=np.float32)
-    positions_norm[:, 0] = 2.0 * (positions_center[:, 0] - x_min) / (x_max - x_min) - 1.0
-    positions_norm[:, 1] = 2.0 * (positions_center[:, 1] - y_min) / (y_max - y_min) - 1.0
-    return positions_norm
 
 
 def load_circuit_samples(circuit_name, circuit_data, data_dir):
@@ -72,8 +48,6 @@ def load_circuit_samples(circuit_name, circuit_data, data_dir):
     if not os.path.isdir(grt_dir):
         return []
 
-    sizes = circuit_data['node_features']
-    nets = circuit_data['nets']
     samples = []
 
     for fname in sorted(os.listdir(grt_dir)):
@@ -82,6 +56,8 @@ def load_circuit_samples(circuit_name, circuit_data, data_dir):
         cfg_name = fname.replace('_dp_grt.json', '').replace('_grt.json', '')
         if cfg_name.startswith('dp_'):
             def_file = f"{cfg_name[3:]}.def"
+        elif cfg_name.endswith('_final'):
+            def_file = f"{cfg_name}.def"
         else:
             def_file = f"{cfg_name}_final.def"
         def_path = os.path.join(data_dir, def_file)
@@ -90,13 +66,15 @@ def load_circuit_samples(circuit_name, circuit_data, data_dir):
 
         try:
             ppa = load_grt_json(os.path.join(grt_dir, fname))
-            positions = parse_macro_positions(def_path, circuit_data)
-            if positions is None:
-                continue
+            placement = parse_placement_state(def_path, circuit_data)
             samples.append({
-                'node_features': compute_node_features(positions, sizes, nets),
+                'node_features': compute_node_features(
+                    placement['macro_positions'],
+                    placement['macro_sizes'],
+                    placement['macro_nets']),
                 'edge_index': circuit_data['edge_index'],
-                'spatial_grid': compute_spatial_grid(positions, sizes, nets),
+                'edge_weights': circuit_data['edge_weights'],
+                'spatial_grid': compute_mixed_size_spatial_grid(placement),
                 'ppa_label': np.array([ppa['WNS'], ppa['TNS'], ppa['Power'], ppa['Area']],
                                       dtype=np.float32),
                 'circuit_id': circuit_name,
@@ -124,6 +102,7 @@ def build_circuit_tensors(samples, device):
             torch.tensor(np.stack([s['ppa_label'] for s in group]),
                          dtype=torch.float32).to(device),
             torch.tensor(group[0]['edge_index'], dtype=torch.long).to(device),
+            torch.tensor(group[0]['edge_weights'], dtype=torch.float32).to(device),
         )
     return result
 
@@ -132,19 +111,19 @@ def compute_norm_stats(circuit_tensors):
     """Per-circuit z-score statistics."""
     return {
         cid: (tg.mean(dim=0), tg.std(dim=0).clamp(min=1e-6))
-        for cid, (_, _, tg, _) in circuit_tensors.items()
+        for cid, (_, _, tg, _, _) in circuit_tensors.items()
     }
 
 
 def train_epoch(model, circuit_tensors, norm_stats, optimizer,
-                lambda_rank, device, batch_size=64):
+                lambda_rank, device, batch_size=32):
     """One epoch: same-circuit batching with round-robin and ranking loss."""
     model.train()
     circuit_ids = list(circuit_tensors.keys())
 
     norm_targets = {}
     for cid in circuit_ids:
-        _, _, targets, _ = circuit_tensors[cid]
+        _, _, targets, _, _ = circuit_tensors[cid]
         mean, std = norm_stats[cid]
         norm_targets[cid] = (targets - mean) / std
 
@@ -152,8 +131,8 @@ def train_epoch(model, circuit_tensors, norm_stats, optimizer,
     cached_preds = {}
     with torch.no_grad():
         for cid in circuit_ids:
-            nf, sp, _, ei = circuit_tensors[cid]
-            chunks = [model(nf[s:s + batch_size], ei, sp[s:s + batch_size])
+            nf, sp, _, ei, ew = circuit_tensors[cid]
+            chunks = [model(nf[s:s + batch_size], ei, sp[s:s + batch_size], ew)
                       for s in range(0, nf.size(0), batch_size)]
             cached_preds[cid] = torch.cat(chunks, dim=0)
 
@@ -174,13 +153,13 @@ def train_epoch(model, circuit_tensors, norm_stats, optimizer,
 
     total_loss, n_batches = 0.0, 0
     for cid, idx in all_batches:
-        nf, sp, _, ei = circuit_tensors[cid]
+        nf, sp, _, ei, ew = circuit_tensors[cid]
         tn = norm_targets[cid]
         B = len(idx)
         K = tn.size(1)
 
         optimizer.zero_grad()
-        pred = model(nf[idx], ei, sp[idx])
+        pred = model(nf[idx], ei, sp[idx], ew)
 
         mse = F.mse_loss(pred, tn[idx])
         diff_true = tn[idx].unsqueeze(1) - tn.unsqueeze(0)
@@ -199,14 +178,14 @@ def train_epoch(model, circuit_tensors, norm_stats, optimizer,
 
 
 def evaluate_circuit(model, node_feats, spatials, targets, edge_index,
-                     device, batch_size=64):
+                     device, batch_size=32, edge_weight=None):
     """Ranking metrics (Kendall tau, Spearman rho) on one circuit."""
     model.eval()
     preds = []
     with torch.no_grad():
         for s in range(0, node_feats.size(0), batch_size):
             preds.append(model(node_feats[s:s + batch_size], edge_index,
-                               spatials[s:s + batch_size]))
+                               spatials[s:s + batch_size], edge_weight))
     pred_np = torch.cat(preds).cpu().numpy()
     target_np = targets.cpu().numpy()
 
@@ -228,8 +207,8 @@ def main():
                         help='Comma-separated circuit names')
     parser.add_argument('--epochs', type=int, default=200)
     parser.add_argument('--lr', type=float, default=5e-4)
-    parser.add_argument('--lambda_rank', type=float, default=0.1)
-    parser.add_argument('--batch_size', type=int, default=64)
+    parser.add_argument('--lambda_rank', type=float, default=0.5)
+    parser.add_argument('--batch_size', type=int, default=32)
     parser.add_argument('--mode', default='train_all',
                         choices=['train_all', 'loco'])
     parser.add_argument('--save', default='checkpoints/ppaplace.pt')
@@ -312,6 +291,8 @@ def main():
                                    dtype=torch.float32).to(device)
             test_ei = torch.tensor(test_samples[0]['edge_index'],
                                    dtype=torch.long).to(device)
+            test_ew = torch.tensor(test_samples[0]['edge_weights'],
+                                   dtype=torch.float32).to(device)
 
             for epoch in range(1, args.epochs + 1):
                 train_epoch(model, ct, ns, optimizer, args.lambda_rank,
@@ -319,7 +300,8 @@ def main():
                 scheduler.step()
                 if epoch % args.eval_every == 0:
                     m = evaluate_circuit(model, test_nf, test_sp, test_tg,
-                                         test_ei, device)
+                                         test_ei, device,
+                                         edge_weight=test_ew)
                     parts = [f"{n}: tau={m[n]['kendall_tau']:+.3f}"
                              for n in ['WNS', 'TNS'] if n in m]
                     print(f"  Epoch {epoch:4d} | {' | '.join(parts)}")

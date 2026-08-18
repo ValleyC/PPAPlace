@@ -22,7 +22,7 @@ from ppaplace.data import load_chipbench_circuit
 from scripts.train import load_circuit_samples
 
 
-def evaluate(model, samples, device, batch_size=64):
+def evaluate(model, samples, device, batch_size=32):
     """Compute ranking metrics on a list of samples."""
     model.eval()
     nf = torch.tensor(np.stack([s['node_features'] for s in samples]),
@@ -31,11 +31,12 @@ def evaluate(model, samples, device, batch_size=64):
                       dtype=torch.float32).to(device)
     tg = np.stack([s['ppa_label'] for s in samples])
     ei = torch.tensor(samples[0]['edge_index'], dtype=torch.long).to(device)
+    ew = torch.tensor(samples[0]['edge_weights'], dtype=torch.float32).to(device)
 
     preds = []
     with torch.no_grad():
         for s in range(0, nf.size(0), batch_size):
-            preds.append(model(nf[s:s + batch_size], ei, sp[s:s + batch_size]))
+            preds.append(model(nf[s:s + batch_size], ei, sp[s:s + batch_size], ew))
     pred_np = torch.cat(preds).cpu().numpy()
 
     results = {}

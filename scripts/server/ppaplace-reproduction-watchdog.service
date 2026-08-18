@@ -1,0 +1,18 @@
+[Unit]
+Description=PPAPlace DREAMPlace/OpenROAD reproduction watchdog
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=%h/Code/PPAPlace/scripts/server/run-reproduction-watchdog
+
+[Service]
+Type=simple
+Environment=WATCHDOG_POLL_SECONDS=300
+Environment=CONTENT_AUDIT_MIN_AVAILABLE_KB=20971520
+ExecStart=/usr/bin/bash %h/Code/PPAPlace/scripts/server/run-reproduction-watchdog %h/experiments/ppaplace/reproduction
+Restart=on-failure
+RestartSec=30
+StandardOutput=append:%h/experiments/ppaplace/reproduction/reproduction_watchdog.log
+StandardError=inherit
+
+[Install]
+WantedBy=default.target

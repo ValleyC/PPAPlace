@@ -26,6 +26,7 @@ def refine_placement(model, circuit_data, positions_norm, device='cuda',
     sizes = circuit_data['node_features']
     nets = circuit_data['nets']
     edge_index = torch.tensor(circuit_data['edge_index'], dtype=torch.long).to(device)
+    edge_weight = torch.tensor(circuit_data['edge_weights'], dtype=torch.float32).to(device)
 
     # Pre-compute static node features
     pin_counts = np.zeros(len(sizes))
@@ -72,7 +73,7 @@ def refine_placement(model, circuit_data, positions_norm, device='cuda',
         spatial = diff_grid(pos, sizes_t, net_pin_positions)
         node_feat = diff_node(pos, sizes_t, nets, pin_counts, net_degrees)
 
-        pred = model(node_feat.unsqueeze(0), edge_index, spatial.unsqueeze(0))
+        pred = model(node_feat.unsqueeze(0), edge_index, spatial.unsqueeze(0), edge_weight)
         loss = pred[0, 0] + pred[0, 1]  # WNS + TNS
 
         loss.backward()

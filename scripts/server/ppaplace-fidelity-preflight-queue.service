@@ -1,0 +1,21 @@
+[Unit]
+Description=PPAPlace remaining-circuit fidelity preflight queue
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=%h/Code/PPAPlace/scripts/server/run-fidelity-preflight-queue
+
+[Service]
+Type=simple
+Environment=PREFLIGHT_POLL_SECONDS=60
+Environment=PREFLIGHT_MIN_AVAILABLE_KB=20971520
+ExecStart=/usr/bin/bash %h/Code/PPAPlace/scripts/server/run-fidelity-preflight-queue %h/experiments/ppaplace/reproduction/label_fidelity/raw
+Restart=on-failure
+RestartSec=300
+Nice=15
+CPUWeight=10
+IOWeight=10
+StandardOutput=append:%h/experiments/ppaplace/reproduction/label_fidelity/fidelity_preflight_queue.log
+StandardError=inherit
+
+[Install]
+WantedBy=default.target
