@@ -5,7 +5,7 @@ for Chip Placement Optimization**, accepted at the **2026 IEEE/ACM
 International Conference on Computer-Aided Design (ICCAD 2026)**, by Ruogu
 Chen and Jie Han of the University of Alberta.
 
-**Paper:** [https://doi.org/10.1145/3831252.3834172](https://doi.org/10.1145/3831252.3834172)
+**Paper:** [arXiv:2608.13790](https://arxiv.org/abs/2608.13790)
 
 PPAPlace learns differentiable post-routing PPA objectives from complete
 mixed-size placement states. Its graph branch models macro connectivity and
@@ -190,13 +190,12 @@ accepted ICCAD 2026 paper and the dataset if you use PPAPlace in published
 work.
 
 ```bibtex
-@inproceedings{chen2026ppaplace,
-  title     = {{PPAPlace}: Differentiable Cross-Stage Objectives for Chip Placement Optimization},
-  author    = {Chen, Ruogu and Han, Jie},
-  booktitle = {2026 IEEE/ACM International Conference on Computer-Aided Design (ICCAD)},
-  address   = {San Jose, CA, USA},
-  year      = {2026},
-  doi       = {10.1145/3831252.3834172},
-  url       = {https://doi.org/10.1145/3831252.3834172}
+@article{chen2026ppaplace,
+  title   = {{PPAPlace}: Differentiable Cross-Stage Objectives for Chip Placement Optimization},
+  author  = {Chen, Ruogu and Han, Jie},
+  journal = {arXiv preprint arXiv:2608.13790},
+  year    = {2026},
+  note    = {Accepted at the 2026 IEEE/ACM International Conference on Computer-Aided Design (ICCAD)},
+  url     = {https://arxiv.org/abs/2608.13790}
 }
 ```

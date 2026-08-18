@@ -14,14 +14,13 @@ date-released: "2026-08-18"
 repository-code: "https://github.com/ValleyC/PPAPlace"
 url: "https://github.com/ValleyC/PPAPlace"
 preferred-citation:
-  type: conference-paper
+  type: article
   title: "PPAPlace: Differentiable Cross-Stage Objectives for Chip Placement Optimization"
   authors:
     - family-names: Chen
       given-names: Ruogu
     - family-names: Han
       given-names: Jie
-  collection-title: "2026 IEEE/ACM International Conference on Computer-Aided Design (ICCAD)"
+  journal: arXiv
   year: 2026
-  doi: 10.1145/3831252.3834172
-  url: "https://doi.org/10.1145/3831252.3834172"
+  url: "https://arxiv.org/abs/2608.13790"
