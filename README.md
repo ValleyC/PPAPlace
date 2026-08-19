@@ -24,9 +24,10 @@ The certified 5,000-placement training dataset is published on Hugging Face:
 **[ValleyC/PPAPlace-5000](https://huggingface.co/datasets/ValleyC/PPAPlace-5000)**
 
 It contains 500 post-global-routing-labeled placements for each of ten
-training circuits. The dataset card documents its files, integrity manifests,
-provenance, and applicable licensing terms. Generated datasets, checkpoints,
-and run outputs are deliberately not stored in this repository.
+training circuits. The dataset card documents its organization, labels,
+generation procedure, provenance, and applicable licensing terms. Generated
+datasets, checkpoints, and run outputs are deliberately not stored in this
+repository.
 
 ## Installation
 
