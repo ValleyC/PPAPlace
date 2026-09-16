@@ -3,7 +3,6 @@
 import numpy as np
 import math
 from typing import Optional, Dict
-from ortools.sat.python import cp_model
 
 SCALE = 10000  # [-1, 1] -> [0, SCALE]
 
@@ -20,8 +19,25 @@ def _size_to_int(size_val: float) -> int:
     return max(1, math.ceil(size_val / 2.0 * SCALE))
 
 
+def is_legal(positions, sizes, tolerance=1e-9):
+    """Check real-valued macro rectangles, including the canvas boundary."""
+    positions, sizes = np.asarray(positions), np.asarray(sizes)
+    if (positions.ndim != 2 or positions.shape[1] != 2 or sizes.shape != positions.shape
+            or not np.isfinite(positions).all() or not np.isfinite(sizes).all()
+            or (sizes <= 0).any()):
+        return False
+    if (np.abs(positions) + sizes / 2 > 1 + tolerance).any():
+        return False
+    for i in range(len(positions)):
+        overlaps = (sizes[i] + sizes[i + 1:]) / 2 - np.abs(positions[i] - positions[i + 1:])
+        if np.any(np.all(overlaps > tolerance, axis=1)):
+            return False
+    return True
+
+
 def legalize(positions, sizes, time_limit=60.0, window_fraction=0.3,
-             num_workers=4, minimize_displacement=True):
+             num_workers=4, minimize_displacement=True,
+             reference_positions=None, max_displacement=None):
     """
     Legalize macro positions: resolve overlaps and enforce boundary constraints.
 
@@ -31,10 +47,30 @@ def legalize(positions, sizes, time_limit=60.0, window_fraction=0.3,
         time_limit: solver time limit (seconds).
         window_fraction: max movement per macro as fraction of canvas.
         minimize_displacement: if True, minimize total Manhattan displacement.
+        reference_positions: optional centers defining a hard trust region.
+        max_displacement: per-axis normalized limit about reference_positions.
 
     Returns:
         (N, 2) legalized center positions, or None if infeasible.
     """
+    positions, sizes = np.asarray(positions, dtype=float), np.asarray(sizes, dtype=float)
+    if (positions.ndim != 2 or positions.shape[1] != 2 or positions.shape != sizes.shape
+            or not np.isfinite(positions).all() or not np.isfinite(sizes).all()
+            or (sizes <= 0).any() or window_fraction < 0 or time_limit <= 0):
+        raise ValueError('Invalid macro geometry or legalization parameters')
+    reference = positions if reference_positions is None else np.asarray(reference_positions, dtype=float)
+    if reference.shape != positions.shape or not np.isfinite(reference).all():
+        raise ValueError('Invalid reference positions')
+    if max_displacement is not None and (not np.isfinite(max_displacement) or max_displacement < 0):
+        raise ValueError('Invalid displacement limit')
+    in_trust_region = max_displacement is None or (np.abs(positions - reference) <= max_displacement).all()
+    if is_legal(positions, sizes) and in_trust_region:
+        return positions.copy()
+    if (sizes > 2).any():
+        return None
+    # Reading/checking existing geometry needs only NumPy. Load the solver only
+    # when legalization actually needs optimization, in the solver runtime.
+    from ortools.sat.python import cp_model
     N = positions.shape[0]
     model = cp_model.CpModel()
 
@@ -57,10 +93,17 @@ def legalize(positions, sizes, time_limit=60.0, window_fraction=0.3,
         y_lo = max(0, bl_y - window)
         y_hi = min(SCALE - h_int[i], bl_y + window)
 
-        if x_lo > x_hi:
-            x_lo, x_hi = 0, max(0, SCALE - w_int[i])
-        if y_lo > y_hi:
-            y_lo, y_hi = 0, max(0, SCALE - h_int[i])
+        if max_displacement is not None:
+            # Integer variables are rectangle lower-left corners; constrain
+            # their exact (possibly half-grid) centers about the original input.
+            lo = (reference[i] - max_displacement + 1) / 2 * SCALE
+            hi = (reference[i] + max_displacement + 1) / 2 * SCALE
+            x_lo = max(x_lo, math.ceil(lo[0] - w_int[i] / 2 - 1e-9))
+            x_hi = min(x_hi, math.floor(hi[0] - w_int[i] / 2 + 1e-9))
+            y_lo = max(y_lo, math.ceil(lo[1] - h_int[i] / 2 - 1e-9))
+            y_hi = min(y_hi, math.floor(hi[1] - h_int[i] / 2 + 1e-9))
+        if x_lo > x_hi or y_lo > y_hi:
+            return None
 
         x = model.new_int_var(x_lo, x_hi, f'x_{i}')
         y = model.new_int_var(y_lo, y_hi, f'y_{i}')
@@ -108,8 +151,10 @@ def legalize(positions, sizes, time_limit=60.0, window_fraction=0.3,
     if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         new_positions = np.zeros_like(positions)
         for i in range(N):
-            new_positions[i, 0] = _to_float(solver.value(x_vars[i]) + w_int[i] // 2)
-            new_positions[i, 1] = _to_float(solver.value(y_vars[i]) + h_int[i] // 2)
+            new_positions[i, 0] = _to_float(solver.value(x_vars[i]) + w_int[i] / 2)
+            new_positions[i, 1] = _to_float(solver.value(y_vars[i]) + h_int[i] / 2)
+        if not is_legal(new_positions, sizes):
+            return None
         return new_positions
     return None
 
@@ -127,45 +172,16 @@ def legalize_dreamplace_output(dreamplace_def, circuit_data, output_def,
     Returns:
         dict with 'success', 'total_displacement_um', 'legalized_positions_norm'.
     """
-    import re
-    from .data import write_placement_def
+    from .data import parse_placement_state, write_placement_def
 
-    with open(dreamplace_def, 'r') as f:
-        text = f.read()
-
-    comp_match = re.search(r'COMPONENTS\s+\d+\s*;(.*?)END COMPONENTS', text, re.DOTALL)
-    if not comp_match:
-        return {'success': False}
-
-    pattern = re.compile(
-        r'-\s+(\S+)\s+(\S+)\s+\+\s+(?:PLACED|FIXED)\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)\s+(\S+)\s*;'
-    )
-    lef_macros = circuit_data['_lef_macros']
-    dp_macros = {}
-    for match in pattern.finditer(comp_match.group(1)):
-        inst_type = match.group(2)
-        if inst_type in lef_macros and lef_macros[inst_type]['is_macro']:
-            dp_macros[match.group(1)] = (int(match.group(3)), int(match.group(4)))
-
-    # Convert to normalized coords
-    macro_names = circuit_data['_macro_names']
-    sizes_def = circuit_data['_sizes_def']
+    # Reuse the complete parser: a missing macro is an error, not a fabricated
+    # position at the center. Candidate orientations determine rectangle sizes.
+    placement = parse_placement_state(dreamplace_def, circuit_data)
+    dp_positions = placement['macro_positions']
+    sizes_norm = placement['macro_sizes']
     norm_bbox = circuit_data['_norm_bbox']
     x_min, y_min, x_max, y_max = norm_bbox
     bbox_w, bbox_h = x_max - x_min, y_max - y_min
-    V = len(macro_names)
-
-    dp_positions = np.zeros((V, 2), dtype=np.float32)
-    for i, name in enumerate(macro_names):
-        if name in dp_macros:
-            bx, by = dp_macros[name]
-            cx = bx + sizes_def[i, 0] / 2
-            cy = by + sizes_def[i, 1] / 2
-            dp_positions[i, 0] = 2.0 * (cx - x_min) / bbox_w - 1.0
-            dp_positions[i, 1] = 2.0 * (cy - y_min) / bbox_h - 1.0
-
-    dp_positions = np.clip(dp_positions, -0.99, 0.99)
-    sizes_norm = circuit_data['node_features']
 
     legalized = legalize(dp_positions, sizes_norm, time_limit=time_limit,
                          window_fraction=window_fraction)
@@ -181,7 +197,9 @@ def legalize_dreamplace_output(dreamplace_def, circuit_data, output_def,
     disp_um_y = disp[:, 1] / 2.0 * bbox_h / circuit_data['_def_units']
     total_disp = float(np.sum(np.sqrt(disp_um_x ** 2 + disp_um_y ** 2)))
 
-    write_placement_def(circuit_data, legalized, output_def)
+    output_data = dict(circuit_data,
+                      _sizes_def=sizes_norm * np.array([bbox_w, bbox_h]) / 2)
+    write_placement_def(output_data, legalized, output_def, template_def=dreamplace_def)
 
     return {
         'success': True,

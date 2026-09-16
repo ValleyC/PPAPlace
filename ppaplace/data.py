@@ -203,6 +203,11 @@ def load_chipbench_circuit(data_dir: str, circuit_name: Optional[str] = None,
     lef_dir = os.path.join(data_dir, 'lef')
     lef_paths = [os.path.join(lef_dir, f) for f in sorted(os.listdir(lef_dir))
                  if f.endswith('.lef')] if os.path.isdir(lef_dir) else []
+    # Circuit-specific macro libraries supplement the platform cell library.
+    extra_lef = os.path.join(data_dir, 'lef_extra')
+    if os.path.isdir(extra_lef):
+        lef_paths.extend(os.path.join(extra_lef, f) for f in sorted(os.listdir(extra_lef))
+                         if f.endswith('.lef'))
 
     lef_macros = parse_lef_macros(lef_paths)
 
@@ -527,7 +532,8 @@ def _read_def_component_section(def_path: str) -> str:
     return ''.join(lines)
 
 
-def parse_placement_state(def_path: str, circuit_data: Dict) -> Dict:
+def parse_placement_state(def_path: str, circuit_data: Dict,
+                          component_section: Optional[str] = None) -> Dict:
     """
     Parse candidate-specific macro and standard-cell state from a DEF.
 
@@ -546,7 +552,8 @@ def parse_placement_state(def_path: str, circuit_data: Dict) -> Dict:
     statuses = [None] * component_count
     found = np.zeros(component_count, dtype=bool)
 
-    section = _read_def_component_section(def_path)
+    section = (_read_def_component_section(def_path)
+               if component_section is None else component_section)
     for block in re.split(r'(?:^|\n)\s*-\s+', section):
         block = block.strip()
         if not block:
@@ -666,6 +673,27 @@ def parse_placement_state(def_path: str, circuit_data: Dict) -> Dict:
 # DEF Writer
 # ---------------------------------------------------------------------------
 
+def remove_soft_placement_blockages(def_text):
+    """Remove soft placement guides only; retain hard and routing blockages.
+
+    Some DREAMPlace builds treat SOFT placement guides as hard obstacles. Use
+    this explicitly when evaluating randomized macros without inherited guides.
+    """
+    section = re.search(r'\bBLOCKAGES\s+(\d+)\s*;(.*?)\bEND\s+BLOCKAGES\b', def_text, re.DOTALL)
+    if section is None:
+        return def_text, 0
+    entries = re.findall(r'-\s+.*?;', section.group(2), re.DOTALL)
+    if len(entries) != int(section.group(1)):
+        raise ValueError('Cannot parse every DEF blockage record')
+    kept = [entry for entry in entries if not (
+        re.match(r'-\s+PLACEMENT\b', entry) and re.search(r'\+\s+SOFT\b', entry))]
+    removed = len(entries) - len(kept)
+    if not removed:
+        return def_text, 0
+    replacement = ('BLOCKAGES %d ;\n%s\nEND BLOCKAGES' % (len(kept), '\n'.join(kept))) if kept else ''
+    return def_text[:section.start()] + replacement + def_text[section.end():], removed
+
+
 def denormalize_positions(positions_norm, norm_bbox, sizes_def):
     """Convert normalized [-1, 1] center positions to DEF bottom-left integer coords."""
     x_min, y_min, x_max, y_max = norm_bbox
@@ -688,7 +716,8 @@ def denormalize_positions(positions_norm, norm_bbox, sizes_def):
     return bl_int
 
 
-def write_placement_def(data: Dict, positions_norm: np.ndarray, output_path: str) -> str:
+def write_placement_def(data: Dict, positions_norm: np.ndarray, output_path: str,
+                        template_def: Optional[str] = None) -> str:
     """
     Write a DEF file with updated macro positions.
 
@@ -703,30 +732,35 @@ def write_placement_def(data: Dict, positions_norm: np.ndarray, output_path: str
     for i, name in enumerate(data['_macro_names']):
         macro_placements[name] = (int(bl_positions[i, 0]), int(bl_positions[i, 1]))
 
-    with open(data['_pre_place_def'], 'r') as f:
-        lines = f.readlines()
-
-    comp_pattern = re.compile(
-        r'^(\s*-\s+)(\S+)(\s+\S+\s+\+\s+)(?:PLACED|FIXED)(\s+\(\s*)-?\d+\s+-?\d+(\s*\)\s+\S+\s*;)'
-    )
-
-    output_lines = []
-    for line in lines:
-        match = comp_pattern.match(line)
-        if match:
-            inst_name = match.group(2)
-            if inst_name in macro_placements:
-                x, y = macro_placements[inst_name]
-                output_lines.append(
-                    f"{match.group(1)}{inst_name}{match.group(3)}"
-                    f"FIXED{match.group(4)}{x} {y}{match.group(5)}\n"
-                )
-                continue
-        output_lines.append(line)
+    with open(template_def or data['_pre_place_def'], 'r') as f:
+        text = f.read()
+    section = re.search(r'(COMPONENTS\s+\d+\s*;)(.*?)(END COMPONENTS)', text, re.DOTALL)
+    if section is None:
+        raise ValueError('Missing COMPONENTS section in output template')
+    changed = set()
+    def update_component(match):
+        block = match.group(0)
+        name = match.group(1)
+        if name not in macro_placements:
+            return block
+        if name in changed:
+            raise ValueError(f'Duplicate macro in output template: {name}')
+        x, y = macro_placements[name]
+        block, count = re.subn(
+            r'\+\s+(?:PLACED|FIXED)\s+\(\s*-?\d+\s+-?\d+\s*\)',
+            f'+ FIXED ( {x} {y} )', block, count=1)
+        if count != 1:
+            raise ValueError(f'Cannot update macro placement: {name}')
+        changed.add(name)
+        return block
+    body = re.sub(r'(?m)^\s*-\s+(\S+)\s+[^;]*;', update_component, section.group(2))
+    if changed != set(macro_placements):
+        raise ValueError(f'Macros missing from output template: {set(macro_placements) - changed}')
+    output_text = text[:section.start(2)] + body + text[section.end(2):]
 
     os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
     with open(output_path, 'w') as f:
-        f.writelines(output_lines)
+        f.write(output_text)
 
     return output_path
 
@@ -739,17 +773,19 @@ def load_grt_json(json_path: str) -> dict:
     """Load PPA metrics from a ChiPBench post-GRT JSON file."""
     with open(json_path) as f:
         m = json.load(f)
-    return {
-        'WNS': m.get('globalroute__timing__setup__ws',
-                      m.get('timing__setup__ws', 0.0)),
-        'TNS': m.get('globalroute__timing__setup__tns',
-                      m.get('timing__setup__tns', 0.0)),
-        'Power': m.get('globalroute__power__total',
-                       m.get('power__total', 0.0)),
-        # The manuscript defines Area as physical footprint, which is fixed by
-        # the floorplan within each circuit.  ChiPBench records this directly
-        # in its post-GRT metrics.
-        'Area': m.get('globalroute__design__core__area',
-                      m.get('globalroute__design__die__area',
-                            m.get('globalroute__design__instance__area', 0.0))),
+    fields = {
+        'WNS': ('globalroute__timing__setup__ws', 'timing__setup__ws'),
+        'TNS': ('globalroute__timing__setup__tns', 'timing__setup__tns'),
+        'Power': ('globalroute__power__total', 'power__total'),
+        'Area': ('globalroute__design__core__area',),
     }
+    result = {}
+    for name, alternatives in fields.items():
+        key = next((key for key in alternatives if key in m), None)
+        if key is None:
+            raise ValueError(f'Missing {name} label in {json_path}')
+        value = float(m[key])
+        if not math.isfinite(value):
+            raise ValueError(f'Non-finite {name} label in {json_path}')
+        result[name] = value
+    return result

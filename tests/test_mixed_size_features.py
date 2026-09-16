@@ -68,6 +68,16 @@ END DESIGN
             with open(path, 'w', encoding='utf-8') as stream:
                 stream.write(text)
             placement = parse_placement_state(path, circuit)
+            from ppaplace.legalize import legalize_dreamplace_output
+            circuit.update(_macro_names=['macro0'], _def_units=1000,
+                           _pre_place_def='/unused/reference/with/old/guides.def')
+            output = os.path.join(directory, 'legalized.def')
+            result = legalize_dreamplace_output(path, circuit, output)
+            self.assertTrue(result['success'])
+            restored = parse_placement_state(output, circuit)
+            np.testing.assert_allclose(restored['macro_positions'], placement['macro_positions'])
+            np.testing.assert_array_equal(restored['component_orientations'], placement['component_orientations'])
+            np.testing.assert_array_equal(restored['component_positions'][1:], placement['component_positions'][1:])
 
         # W swaps the macro's 20x10 base size to a 10x20 placed bbox.
         np.testing.assert_allclose(

@@ -17,15 +17,15 @@ Usage:
 import os
 import sys
 import argparse
+import json
+from pathlib import Path
 import numpy as np
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-from ppaplace.model import PPAPredictor
-from ppaplace.data import load_chipbench_circuit, write_placement_def
-from ppaplace.legalize import legalize_dreamplace_output
+from ppaplace.data import load_chipbench_circuit, write_placement_def, parse_placement_state
+from ppaplace.checkpoint import load_predictor
 from ppaplace.refine import refine_placement
-from scripts.train import parse_macro_positions
 
 
 def main():
@@ -39,15 +39,19 @@ def main():
                         help='Output refined DEF')
     parser.add_argument('--steps', type=int, default=30)
     parser.add_argument('--lr', type=float, default=0.001)
+    parser.add_argument('--max_displacement', type=float, default=0.05,
+                        help='Hard per-axis normalized limit, including legalization')
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
+    parser.add_argument('--report_json', type=Path,
+                        help='Write geometry checks and costs for the actual exported DEF')
     args = parser.parse_args()
+    if Path(args.output_def).exists() or (args.report_json and args.report_json.exists()):
+        parser.error('Choose new output paths; input and earlier exports are preserved')
 
     device = torch.device(args.device)
 
     # Load model
-    ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    model = PPAPredictor().to(device)
-    model.load_state_dict(ckpt['model_state_dict'])
+    model, ckpt = load_predictor(args.checkpoint, device)
 
     # Load circuit
     circuit_data = load_chipbench_circuit(args.circuit_dir)
@@ -55,31 +59,60 @@ def main():
           f"({circuit_data['n_components']} macros)")
 
     # Parse initial positions
-    positions = parse_macro_positions(args.input_def, circuit_data)
-    if positions is None:
-        print("Failed to parse input DEF.")
-        return
+    placement = parse_placement_state(args.input_def, circuit_data)
+    positions = placement['macro_positions']
 
     # Run gradient refinement
     print(f"Running gradient refinement ({args.steps} steps, lr={args.lr})...")
     result = refine_placement(model, circuit_data, positions, device=device,
-                              lr=args.lr, steps=args.steps)
+                              lr=args.lr, steps=args.steps, placement_state=placement,
+                              max_displacement=args.max_displacement)
 
     refined_positions = result['positions']
     traj = result['trajectory']
-    print(f"  WNS: {traj[0]['WNS']:.4f} -> {traj[-1]['WNS']:.4f}")
-    print(f"  TNS: {traj[0]['TNS']:.4f} -> {traj[-1]['TNS']:.4f}")
+    print(f"  Normalized timing cost: {result['initial_loss']:.4f} -> {result['best_loss']:.4f}")
 
     # Legalize and write
-    from ppaplace.legalize import legalize
-    sizes = circuit_data['node_features']
+    from ppaplace.legalize import is_legal, legalize
+    sizes = placement['macro_sizes']
     legalized = legalize(refined_positions, sizes, time_limit=30.0,
-                         window_fraction=0.5)
+                         window_fraction=args.max_displacement,
+                         reference_positions=positions, max_displacement=args.max_displacement)
     if legalized is None:
-        print("Legalization failed, using unlegalized positions.")
-        legalized = refined_positions
+        raise RuntimeError('Legalization failed; no placement was exported')
 
-    write_placement_def(circuit_data, legalized, args.output_def)
+    # The legalizer changes coordinates; do not claim the pre-legalization
+    # prediction for its output, or choose a worse surrogate point over a legal input.
+    checked = refine_placement(model, circuit_data, legalized, device=device,
+        steps=0, placement_state=placement, max_displacement=0, verbose=False)
+    if checked['initial_loss'] > result['initial_loss'] and is_legal(positions, sizes):
+        legalized = positions
+        final_cost = result['initial_loss']
+        print('Legalization did not improve the predicted timing cost; retaining the legal input.')
+    else:
+        final_cost = checked['initial_loss']
+    print(f'  Legalized normalized timing cost: {final_cost:.4f}')
+
+    x0, y0, x1, y1 = circuit_data['_norm_bbox']
+    output_data = dict(circuit_data, _sizes_def=sizes * np.array([x1 - x0, y1 - y0]) / 2)
+    write_placement_def(output_data, legalized, args.output_def, template_def=args.input_def)
+    if args.report_json:
+        from scripts.verify_refinement_export import compare_states
+        exported = parse_placement_state(args.output_def, circuit_data)
+        geometry = compare_states(placement, exported, args.max_displacement)
+        actual = refine_placement(model, circuit_data, exported['macro_positions'],
+            device=device, steps=0, placement_state=exported, max_displacement=0, verbose=False)
+        report = dict(checkpoint=str(Path(args.checkpoint).resolve()),
+            input_def=str(Path(args.input_def).resolve()), output_def=str(Path(args.output_def).resolve()),
+            steps=args.steps, lr=args.lr, max_displacement=args.max_displacement,
+            initial_predicted_cost=result['initial_loss'],
+            best_unlegalized_predicted_cost=result['best_loss'],
+            exported_predicted_cost=actual['initial_loss'], geometry=geometry,
+            target_transform=model.target_transform,
+            interpretation='Surrogate scores and legal geometry only; not measured timing')
+        args.report_json.parent.mkdir(parents=True, exist_ok=True)
+        with args.report_json.open('x') as stream:
+            json.dump(report, stream, indent=2)
     print(f"Written: {args.output_def}")
 
 

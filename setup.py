@@ -16,7 +16,7 @@ setup(
     author='Ruogu Chen and Jie Han',
     url='https://github.com/ValleyC/PPAPlace',
     packages=find_packages(),
-    python_requires='>=3.8',
+    python_requires='>=3.9',
     install_requires=[
         'torch>=2.0',
         'numpy>=1.23,<1.24',
@@ -25,6 +25,7 @@ setup(
         'pyyaml>=6.0',
         'ortools==9.10.4067',
         'pandas==2.0.3',
+        'zstandard>=0.22',
     ],
     classifiers=[
         'Development Status :: 4 - Beta',

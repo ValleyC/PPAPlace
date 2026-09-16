@@ -52,7 +52,11 @@ def random_hyperparams(rng):
 
 
 def order_lef_files(lef_dir):
-    """Return LEFs in parser-safe order: technology, cells, then macros."""
+    """Return absolute LEFs in parser-safe technology/cell/macro order.
+
+    DREAMPlace runs from its own installation directory, not the caller's cwd.
+    """
+    lef_dir = os.path.abspath(os.path.expanduser(lef_dir))
     names = [name for name in os.listdir(lef_dir) if name.endswith('.lef')]
 
     def priority(name):
@@ -184,6 +188,8 @@ def main():
              'execution is supported when --n_target=0; the sampled '
              'configuration list remains deterministic.')
     parser.add_argument('--skip_existing', action='store_true')
+    parser.add_argument('--ignore_soft_blockages', action='store_true',
+                        help='Generate without inherited SOFT placement guides; keep hard/routing blockages')
     parser.add_argument(
         '--keep_intermediates', action='store_true',
         help='Keep mixed-size, legalized, and std-cell DREAMPlace outputs. '
@@ -227,6 +233,15 @@ def main():
     runtime_result_dir = os.path.join(args.output_dir, 'dreamplace_results')
     os.makedirs(runtime_config_dir, exist_ok=True)
     os.makedirs(runtime_result_dir, exist_ok=True)
+    removed_soft_guides = 0
+    if args.ignore_soft_blockages:
+        from ppaplace.data import remove_soft_placement_blockages
+        with open(def_input, encoding='utf-8') as stream:
+            cleaned, removed_soft_guides = remove_soft_placement_blockages(stream.read())
+        def_input = os.path.join(runtime_config_dir, 'placement_input.def')
+        with open(def_input, 'w', encoding='utf-8') as stream:
+            stream.write(cleaned)
+        print(f'Ignoring {removed_soft_guides} inherited soft placement guides; hard/routing blockages retained.', flush=True)
 
     rng = np.random.default_rng(args.master_seed)
     configs = [random_hyperparams(rng) for _ in range(args.n_configs)]
@@ -414,6 +429,8 @@ def main():
             'dreamplace_successes': n_success,
             'requested_target': args.n_target,
             'master_seed': args.master_seed,
+            'ignore_soft_blockages': args.ignore_soft_blockages,
+            'removed_soft_placement_guides': removed_soft_guides,
             'completed_at': time.strftime('%Y-%m-%dT%H:%M:%SZ',
                                           time.gmtime()),
         }, stream, indent=2, sort_keys=True)

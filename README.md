@@ -7,6 +7,9 @@ Chen and Jie Han of the University of Alberta.
 
 **Paper:** [arXiv:2608.13790](https://arxiv.org/abs/2608.13790)
 
+See [training and evaluation](docs/TRAINING_AND_EVALUATION.md) for feature
+preparation, training, held-out evaluation, and checkpoint usage.
+
 PPAPlace learns differentiable post-routing PPA objectives from complete
 mixed-size placement states. Its graph branch models macro connectivity and
 its spatial branch uses standard-cell density, full-net pin concentration,
@@ -31,7 +34,7 @@ repository.
 
 ## Installation
 
-PPAPlace requires Linux and Python 3.8 or newer. A CUDA-capable GPU is
+PPAPlace requires Linux and Python 3.9 or newer. A CUDA-capable GPU is
 recommended for DREAMPlace and model training.
 
 ```bash
@@ -54,12 +57,18 @@ External tools are needed only to regenerate placements or labels:
 
 ## Use the published dataset
 
-Download the dataset from Hugging Face and unpack each circuit archive as
-described in its dataset card. Point `--data_root` at the resulting root:
+Download the dataset from Hugging Face and prepare features using matching
+ChiPBench DEF/LEF inputs. The archives can be streamed without unpacking them:
 
 ```bash
+python scripts/prepare_features.py \
+  --release-root /path/to/PPAPlace-5000 \
+  --benchmark-root /path/to/ChiPBench/dataset/data \
+  --circuits bp_fe,bp_be12,isa_npu,bp_multi,or1200,swerv_wrapper43,vga_lcd,ethernet,dft68,mor1kx \
+  --output-dir /path/to/features
+
 python scripts/train.py \
-  --data_root /path/to/ppaplace-training-5000 \
+  --cache_dir /path/to/features \
   --circuits bp_fe,bp_be12,isa_npu,bp_multi,or1200,swerv_wrapper43,vga_lcd,ethernet,dft68,mor1kx \
   --epochs 200 \
   --save checkpoints/ppaplace.pt
@@ -70,7 +79,7 @@ For leave-one-circuit-out evaluation, use `--mode loco`:
 ```bash
 python scripts/train.py \
   --mode loco \
-  --data_root /path/to/ppaplace-training-5000 \
+  --cache_dir /path/to/features \
   --circuits bp_fe,ethernet,dft68
 ```
 

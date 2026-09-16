@@ -19,7 +19,20 @@ DEF_DIR=${2:-}
 OUTPUT_DIR=${3:-}
 REQUESTED_MAX_PARALLEL=${4:-8}
 STAGE_TIMEOUT=${STAGE_TIMEOUT:-7200}
+GRT_TIMEOUT=${GRT_TIMEOUT:-$STAGE_TIMEOUT}
 STOP_AFTER_LABELS=${STOP_AFTER_LABELS:-0}
+PPAPLACE_PRESERVE_INPUT=${PPAPLACE_PRESERVE_INPUT:-0}
+PPAPLACE_FLOW_PREFIX=${PPAPLACE_FLOW_PREFIX:-eval}
+PPAPLACE_SCRIPTS_DIR=$(cd "$(dirname "$0")" && pwd)
+
+if [[ "$PPAPLACE_PRESERVE_INPUT" != 0 && "$PPAPLACE_PRESERVE_INPUT" != 1 ]]; then
+    echo "PPAPLACE_PRESERVE_INPUT must be 0 (legacy) or 1 (preserved candidate handoff)." >&2
+    exit 2
+fi
+if ! [[ "$PPAPLACE_FLOW_PREFIX" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "PPAPLACE_FLOW_PREFIX must contain only letters, digits, underscores, or hyphens." >&2
+    exit 2
+fi
 
 if [ -z "$CIRCUIT" ] || [ -z "$DEF_DIR" ] || [ -z "$OUTPUT_DIR" ]; then
     echo "Usage: grt_eval.sh <circuit> <def_dir> <output_dir> [max_parallel]"
@@ -40,11 +53,15 @@ case "$CIRCUIT" in
         MEMORY_SAFE_PARALLEL=1
         DEFAULT_WORKER_MEMORY_MIB=8192
         ;;
-    swerv_wrapper43|vga_lcd)
+    black_parrot)
+        MEMORY_SAFE_PARALLEL=2
+        DEFAULT_WORKER_MEMORY_MIB=8192
+        ;;
+    swerv_wrapper43|vga_lcd|swerv_wrapper|ariane133|ariane136)
         MEMORY_SAFE_PARALLEL=2
         DEFAULT_WORKER_MEMORY_MIB=5120
         ;;
-    mor1kx)
+    mor1kx|bp_be)
         MEMORY_SAFE_PARALLEL=4
         DEFAULT_WORKER_MEMORY_MIB=3584
         ;;
@@ -98,7 +115,13 @@ echo "Post-GRT concurrency: requested=$REQUESTED_MAX_PARALLEL effective=$MAX_PAR
 
 CHIPBENCH_DIR=${CHIPBENCH_FLOW_DIR:-${CHIPBENCH_ROOT:-/ChiPBench}/flow}
 
+# Workers change into the flow directory. Resolve caller-relative paths before
+# constructing configs, logs, and scratch paths so that this does not retarget
+# inputs or outputs when the caller uses the documented relative directories.
+CHIPBENCH_DIR=$(cd "$CHIPBENCH_DIR" && pwd)
+DEF_DIR=$(cd "$DEF_DIR" && pwd)
 mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR=$(cd "$OUTPUT_DIR" && pwd)
 
 # Map circuit names to ChiPBench design config paths
 get_design_config() {
@@ -134,7 +157,7 @@ eval_one_def() {
     local DEF_PATH=$1
     local BASENAME
     BASENAME=$(basename "$DEF_PATH" .def)
-    local EVAL_NAME="eval_${BASENAME}"
+    local EVAL_NAME="${PPAPLACE_FLOW_PREFIX}_${BASENAME}"
     local JSON_OUT="$OUTPUT_DIR/${BASENAME}_grt.json"
     local RUN_LOG="$OUTPUT_DIR/logs/${BASENAME}.log"
     local RESULT_PATH="$CHIPBENCH_DIR/results/nangate45/$DESIGN_NICKNAME/$EVAL_NAME"
@@ -181,10 +204,14 @@ eval_one_def() {
         printf -v cleanup_command 'rm -f -- %q %q' "$CLEAN_DEF" "$JSON_TEMP"
     fi
     trap "$cleanup_command" EXIT
-    sed 's/\\//g' "$DEF_PATH" > "$CLEAN_DEF"
-
-    # Remove BLOCKAGES section if present (causes issues with some circuits)
-    sed -i '/^BLOCKAGES/,/^END BLOCKAGES/d' "$CLEAN_DEF"
+    if [[ "$PPAPLACE_PRESERVE_INPUT" == 1 ]]; then
+        cp "$DEF_PATH" "$CLEAN_DEF"
+    else
+        sed 's/\\//g' "$DEF_PATH" > "$CLEAN_DEF"
+        # Historical compatibility path; new comparisons should explicitly
+        # preserve candidate constraints and fixed macro locations.
+        sed -i '/^BLOCKAGES/,/^END BLOCKAGES/d' "$CLEAN_DEF"
+    fi
 
     # Run flow stages: def2db -> place-global -> CTS -> GRT
     cd "$CHIPBENCH_DIR"
@@ -202,10 +229,16 @@ eval_one_def() {
          TARGET_DB_PATH=3_3_place_gp.odb \
          def2db >>"$RUN_LOG" 2>&1 || return 1
 
-    timeout --kill-after=60s "$STAGE_TIMEOUT" make \
+    if [[ "$PPAPLACE_PRESERVE_INPUT" == 1 ]]; then
+        PPAPLACE_CHECK_ODB="$RESULT_PATH/3_3_place_gp.odb" \
+            timeout --kill-after=60s "$STAGE_TIMEOUT" "$OPENROAD_EXE" -exit -no_init \
+                "$PPAPLACE_SCRIPTS_DIR/validate_fixed_macros.tcl" >>"$RUN_LOG" 2>&1 || return 1
+    else
+        timeout --kill-after=60s "$STAGE_TIMEOUT" make \
          NUM_CORES="${NUM_CORES:-8}" DESIGN_CONFIG="$CONFIG" \
          FLOW_VARIANT="$EVAL_NAME" \
          macro-pre_macro_GPFlow >>"$RUN_LOG" 2>&1 || return 1
+    fi
 
     timeout --kill-after=60s "$STAGE_TIMEOUT" make \
          NUM_CORES="${NUM_CORES:-8}" DESIGN_CONFIG="$CONFIG" \
@@ -217,7 +250,7 @@ eval_one_def() {
          FLOW_VARIANT="$EVAL_NAME" \
          do-cts >>"$RUN_LOG" 2>&1 || return 1
 
-    timeout --kill-after=60s "$STAGE_TIMEOUT" make \
+    timeout --kill-after=60s "$GRT_TIMEOUT" make \
          NUM_CORES="${NUM_CORES:-8}" DESIGN_CONFIG="$CONFIG" \
          FLOW_VARIANT="$EVAL_NAME" \
          do-grt >>"$RUN_LOG" 2>&1 || return 1
@@ -225,6 +258,8 @@ eval_one_def() {
     # Extract GRT metrics JSON
     local GRT_JSON="$CHIPBENCH_DIR/logs/nangate45/$DESIGN_NICKNAME/$EVAL_NAME/5_1_grt.json"
     if [ -f "$GRT_JSON" ]; then
+        python3 "$PPAPLACE_SCRIPTS_DIR/check_grt_output.py" "$GRT_JSON" \
+            --result-dir "$RESULT_PATH" >>"$RUN_LOG" 2>&1 || return 1
         cp "$GRT_JSON" "$JSON_TEMP"
         test -s "$JSON_TEMP"
         mv "$JSON_TEMP" "$JSON_OUT"
@@ -236,8 +271,9 @@ eval_one_def() {
 }
 
 export -f eval_one_def
-export OUTPUT_DIR CHIPBENCH_DIR CONFIG CIRCUIT DESIGN_NICKNAME STAGE_TIMEOUT
+export OUTPUT_DIR CHIPBENCH_DIR CONFIG CIRCUIT DESIGN_NICKNAME STAGE_TIMEOUT GRT_TIMEOUT
 export STOP_AFTER_LABELS
+export PPAPLACE_PRESERVE_INPUT PPAPLACE_SCRIPTS_DIR PPAPLACE_FLOW_PREFIX
 
 # Process all DEFs in deterministic configuration order.  The stop-after
 # boundary can leave up to MAX_PARALLEL candidates in flight, so filesystem
@@ -249,6 +285,6 @@ find "$DEF_DIR" -maxdepth 1 -name "*.def" -type f -print0 | \
 STATUS=$?
 set -e
 
-N_DONE=$(ls "$OUTPUT_DIR"/*.json 2>/dev/null | wc -l)
+N_DONE=$(find "$OUTPUT_DIR" -maxdepth 1 -type f -name '*.json' -printf '.' | wc -c)
 echo "Done: $N_DONE GRT JSONs in $OUTPUT_DIR"
 exit "$STATUS"

@@ -12,18 +12,20 @@ Usage:
 import os
 import sys
 import argparse
+import json
+from pathlib import Path
 import numpy as np
 import torch
-from scipy import stats
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-from ppaplace.model import PPAPredictor
 from ppaplace.data import load_chipbench_circuit
-from scripts.train import load_circuit_samples
+from scripts.train import load_circuit_samples, load_feature_cache
+from ppaplace.checkpoint import checkpoint_exposure, load_predictor
+from ppaplace.targets import TARGET_CONVENTION, ranking_metrics, to_costs
 
 
-def evaluate(model, samples, device, batch_size=32):
-    """Compute ranking metrics on a list of samples."""
+def predict(model, samples, device, batch_size=32):
+    """Return raw labels and predicted costs in exactly the sample input order."""
     model.eval()
     nf = torch.tensor(np.stack([s['node_features'] for s in samples]),
                       dtype=torch.float32).to(device)
@@ -39,23 +41,23 @@ def evaluate(model, samples, device, batch_size=32):
             preds.append(model(nf[s:s + batch_size], ei, sp[s:s + batch_size], ew))
     pred_np = torch.cat(preds).cpu().numpy()
 
-    results = {}
-    for k, name in enumerate(['WNS', 'TNS', 'Power']):
-        if tg[:, k].std() < 1e-8:
-            continue
-        tau, _ = stats.kendalltau(tg[:, k], pred_np[:, k])
-        rho, _ = stats.spearmanr(tg[:, k], pred_np[:, k])
+    if getattr(model, 'target_convention', 'raw_legacy') != TARGET_CONVENTION:
+        pred_np = to_costs(pred_np)
+    return tg, pred_np
 
-        # Top-5 selection accuracy
-        N = len(tg)
-        top5_true = set(np.argsort(tg[:, k])[:5])
-        top5_pred = set(np.argsort(pred_np[:, k])[:5])
-        top5_acc = len(top5_true & top5_pred) / 5
 
-        results[name] = {
-            'kendall_tau': tau, 'spearman_rho': rho, 'top5_acc': top5_acc,
-        }
-    return results
+def evaluate(model, samples, device, batch_size=32):
+    """Compute ranking metrics on a list of samples."""
+    return ranking_metrics(*predict(model, samples, device, batch_size))
+
+
+def held_out_samples(samples, checkpoint):
+    exposed, groups = checkpoint_exposure(checkpoint)
+    seen = exposed['train'] | exposed['validation']
+    seen_groups = groups['train'] | groups['validation']
+    return [s for s in samples
+            if (s['circuit_id'], s['sample_id']) not in seen
+            and (s['circuit_id'], s.get('group_id')) not in seen_groups]
 
 
 def main():
@@ -63,14 +65,15 @@ def main():
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--circuits', required=True)
     parser.add_argument('--data_root', default='data')
+    parser.add_argument('--cache_dir', type=Path)
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--allow_training_samples', action='store_true',
+                        help='Explicitly permit non-held-out diagnostics')
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args()
 
     device = torch.device(args.device)
-    ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-
-    model = PPAPredictor().to(device)
-    model.load_state_dict(ckpt['model_state_dict'])
+    model, ckpt = load_predictor(args.checkpoint, device)
 
     circuit_list = [c.strip() for c in args.circuits.split(',')]
 
@@ -78,24 +81,36 @@ def main():
           f"{'TNS_tau':>8s} {'TNS_rho':>8s} {'Top5':>6s}")
     print('-' * 62)
 
+    reports = {}
     for cname in circuit_list:
-        chipbench_dir = os.path.join(args.data_root, 'chipbench', cname)
-        data_dir = os.path.join(args.data_root, 'dreamplace', cname)
-        cdata = load_chipbench_circuit(chipbench_dir)
-        samples = load_circuit_samples(cname, cdata, data_dir)
+        if args.cache_dir:
+            samples, config = load_feature_cache(args.cache_dir / f'{cname}.npz', cname)
+            if config != ckpt.get('feature_config', {}):
+                raise ValueError('Checkpoint and evaluation feature settings differ')
+        else:
+            chipbench_dir = os.path.join(args.data_root, 'chipbench', cname)
+            data_dir = os.path.join(args.data_root, 'dreamplace', cname)
+            cdata = load_chipbench_circuit(chipbench_dir)
+            samples = load_circuit_samples(cname, cdata, data_dir,
+                model.feature_version, device, model.feature_config)
+        if not args.allow_training_samples:
+            samples = held_out_samples(samples, ckpt)
         if not samples:
             print(f"{cname:<16s} no data")
             continue
 
         r = evaluate(model, samples, device)
+        reports[cname] = r
         wns = r.get('WNS', {})
         tns = r.get('TNS', {})
-        print(f"{cname:<16s} "
-              f"{wns.get('kendall_tau', 0):+8.3f} "
-              f"{wns.get('spearman_rho', 0):+8.3f} "
-              f"{tns.get('kendall_tau', 0):+8.3f} "
-              f"{tns.get('spearman_rho', 0):+8.3f} "
-              f"{wns.get('top5_acc', 0):6.0%}")
+        def fmt(value):
+            return f'{value:+8.3f}' if value is not None else '     n/a'
+        print(f"{cname:<16s} {fmt(wns.get('kendall_tau'))} {fmt(wns.get('spearman_rho'))} "
+              f"{fmt(tns.get('kendall_tau'))} {fmt(tns.get('spearman_rho'))} "
+              f"{fmt(wns.get('top5_acc'))}")
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(reports, indent=2))
 
 
 if __name__ == '__main__':

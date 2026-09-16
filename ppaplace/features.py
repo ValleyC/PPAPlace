@@ -1,9 +1,8 @@
 """
-Feature extraction for the PPA predictor.
+Legacy feature extraction retained for historical checkpoints and data audits.
 
-Provides both NumPy (for data preprocessing) and differentiable PyTorch
-(for gradient-guided placement) implementations of the 5-channel spatial
-grid and 8-dimensional node feature vector.
+New training, evaluation, refinement, and co-optimization use the single
+complete-placement implementation in ppaplace.representation.
 """
 
 import numpy as np
