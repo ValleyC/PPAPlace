@@ -1,0 +1,17 @@
+[Unit]
+Description=PPAPlace certified MOR1KX production promotion and routing handoff
+After=default.target
+
+[Service]
+Type=simple
+Environment=PPAPLACE_ROOT=%h/Code/PPAPlace
+ExecStart=%h/Code/PPAPlace/scripts/server/run-mor1kx-certified-routing-handoff %h/experiments/ppaplace/reproduction
+Restart=on-failure
+RestartSec=300
+Nice=15
+IOSchedulingClass=idle
+KillMode=control-group
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=default.target

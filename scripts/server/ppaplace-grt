@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+. "$HOME/bin/chipbench-env.sh"
+repo="${PPAPLACE_ROOT:-$HOME/Code/PPAPlace}"
+exec bash "$repo/scripts/grt_eval.sh" "$@"

@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: >-
+  If you use PPAPlace, please cite the accepted ICCAD 2026 paper, this
+  software, and the PPAPlace-5000 dataset.
+title: "PPAPlace: Differentiable Cross-Stage Objectives for Chip Placement Optimization"
+type: software
+authors:
+  - family-names: Chen
+    given-names: Ruogu
+  - family-names: Han
+    given-names: Jie
+version: 1.0.0
+date-released: "2026-08-18"
+repository-code: "https://github.com/ValleyC/PPAPlace"
+url: "https://github.com/ValleyC/PPAPlace"
+preferred-citation:
+  type: article
+  title: "PPAPlace: Differentiable Cross-Stage Objectives for Chip Placement Optimization"
+  authors:
+    - family-names: Chen
+      given-names: Ruogu
+    - family-names: Han
+      given-names: Jie
+  journal: arXiv
+  year: 2026
+  url: "https://arxiv.org/abs/2608.13790"

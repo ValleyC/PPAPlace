@@ -1,0 +1,335 @@
+#!/usr/bin/env bash
+# Quickly screen RTLMP weight vectors for distinct macro placements.
+#
+# Usage:
+#   screen-rtlmp-floorplans <circuit> <fidelity-artifact-root> <output-dir> \
+#     "name RTLMP_AREA_WT=..." ["name2 RTLMP_WIRELENGTH_WT=..." ...]
+#
+# The circuit's shared synthesis must already exist in the live ChiPBench flow
+# tree. Each candidate runs only through floorplan, exports a DEF, records the
+# exact arguments/log, and removes its temporary flow-tree state.
+
+set -euo pipefail
+
+CIRCUIT=${1:-}
+FIDELITY_ROOT=${2:-}
+OUTPUT_DIR=${3:-}
+if [[ -z "$CIRCUIT" || -z "$FIDELITY_ROOT" || -z "$OUTPUT_DIR" || $# -lt 4 ]]; then
+    echo "Usage: screen-rtlmp-floorplans <circuit> <fidelity-root> <output-dir> \"name VAR=value ...\" [...]" >&2
+    exit 2
+fi
+shift 3
+CANDIDATES=("$@")
+
+if [[ -f "$HOME/bin/chipbench-env.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "$HOME/bin/chipbench-env.sh"
+fi
+FLOW_DIR=${CHIPBENCH_FLOW_DIR:-${CHIPBENCH_ROOT:-/ChiPBench}/flow}
+OPENROAD_EXE=${OPENROAD_EXE:-$HOME/bin/openroad-chipbench}
+PPAPLACE_ROOT=${PPAPLACE_ROOT:-$HOME/Code/PPAPlace}
+
+case "$CIRCUIT" in
+    bp_be) DESIGN_KEY=bp_be_top ;;
+    bp_fe) DESIGN_KEY=bp_fe_top ;;
+    swerv) DESIGN_KEY=swerv_wrapper ;;
+    *) DESIGN_KEY=$CIRCUIT ;;
+esac
+CONFIG="$FLOW_DIR/designs/nangate45/$DESIGN_KEY/config.mk"
+DESIGN_NICKNAME=$(sed -n \
+    's/^export[[:space:]]\+DESIGN_NICKNAME[[:space:]]*=[[:space:]]*//p' \
+    "$CONFIG" | head -n 1)
+[[ -n "$DESIGN_NICKNAME" ]] || DESIGN_NICKNAME=$DESIGN_KEY
+
+SYNTH_VARIANT=fidelity_shared_synth
+SYNTH_RESULT_DIR="$FLOW_DIR/results/nangate45/$DESIGN_NICKNAME/$SYNTH_VARIANT"
+SYNTH_LOG_DIR="$FLOW_DIR/logs/nangate45/$DESIGN_NICKNAME/$SYNTH_VARIANT"
+SYNTH_OBJECT_DIR="$FLOW_DIR/objects/nangate45/$DESIGN_NICKNAME/$SYNTH_VARIANT"
+
+mkdir -p "$OUTPUT_DIR"
+# A manifest describes the complete set only.  Remove it while a resumed or
+# new screen is in flight, but retain individually complete triples so a
+# timeout/reboot does not discard hours of accepted floorplan work.
+rm -f -- "$OUTPUT_DIR/screen_manifest.json"
+
+if [[ ! -s "$SYNTH_RESULT_DIR/1_synth.v" ]]; then
+    rm -rf -- "$SYNTH_RESULT_DIR" "$SYNTH_LOG_DIR" "$SYNTH_OBJECT_DIR"
+    # Keep the complete tool tree in timeout's process group so expiry cannot
+    # leave detached synthesis or OpenROAD children behind.
+    # Match label_fidelity.sh's production guard.  Large designs can spend
+    # more than two hours in synthesis, and this helper is also callable
+    # directly without the parent's (unexported) timeout variables.
+    timeout --kill-after=60s "${SYNTH_TIMEOUT:-21600}" make -C "$FLOW_DIR" \
+        NUM_CORES="${NUM_CORES:-4}" DESIGN_CONFIG="$CONFIG" \
+        FLOW_VARIANT="$SYNTH_VARIANT" synth \
+        >"$OUTPUT_DIR/shared_synthesis.log" 2>&1
+fi
+for required in 1_synth.v 1_1_yosys.v 1_synth.sdc 1_synth.rtlil clock_period.txt; do
+    if [[ ! -s "$SYNTH_RESULT_DIR/$required" ]]; then
+        echo "Missing shared-synthesis file: $SYNTH_RESULT_DIR/$required" >&2
+        exit 2
+    fi
+done
+
+current_result=
+current_log=
+current_report=
+current_object=
+base_variant=${SCREEN_BASE_VARIANT:-screen_shared_floorplan_base}
+if [[ ! "$base_variant" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+    echo "Unsafe shared floorplan-base variant: $base_variant" >&2
+    exit 2
+fi
+base_result="$FLOW_DIR/results/nangate45/$DESIGN_NICKNAME/$base_variant"
+base_log="$FLOW_DIR/logs/nangate45/$DESIGN_NICKNAME/$base_variant"
+base_report="$FLOW_DIR/reports/nangate45/$DESIGN_NICKNAME/$base_variant"
+base_object="$FLOW_DIR/objects/nangate45/$DESIGN_NICKNAME/$base_variant"
+
+cleanup_current() {
+    [[ -n "$current_result" ]] && rm -rf -- \
+        "$current_result" "$current_log" "$current_report" "$current_object"
+}
+cleanup_base() {
+    rm -rf -- "$base_result" "$base_log" "$base_report" "$base_object"
+}
+cleanup_all() {
+    cleanup_current
+    cleanup_base
+}
+trap cleanup_all EXIT
+
+seed_from_shared_synthesis() {
+    local result_dir=$1 log_dir=$2 object_dir=$3 file
+    mkdir -p "$result_dir" "$log_dir" "$object_dir"
+    for file in 1_synth.v 1_1_yosys.v 1_synth.sdc 1_synth.rtlil \
+                clock_period.txt; do
+        cp -a "$SYNTH_RESULT_DIR/$file" "$result_dir/$file"
+    done
+    for file in "$SYNTH_RESULT_DIR"/mem*.json \
+                "$SYNTH_RESULT_DIR"/synth_stats.txt; do
+        [[ -f "$file" ]] && cp -a "$file" "$result_dir/"
+    done
+    [[ -d "$SYNTH_LOG_DIR" ]] && cp -a "$SYNTH_LOG_DIR/." "$log_dir/"
+    [[ -d "$SYNTH_OBJECT_DIR" ]] && cp -a \
+        "$SYNTH_OBJECT_DIR/." "$object_dir/"
+}
+
+candidate_complete() {
+    local name=$1 expected_args=$2
+    [[ -f "$OUTPUT_DIR/$name.args" ]] &&
+        [[ $(<"$OUTPUT_DIR/$name.args") == "$expected_args" ]] &&
+        [[ -s "$OUTPUT_DIR/$name.def" ]] &&
+        [[ -s "$OUTPUT_DIR/$name.floorplan.log" ]] &&
+        floorplan_log_clean "$OUTPUT_DIR/$name.floorplan.log"
+}
+
+floorplan_log_clean() {
+    local path=$1
+    ! grep -Eq \
+        '(\[ERROR([[:space:]]|\])|(^|[[:space:]])ERROR[[:space:]]|command failed:|^[[:space:]]*Error:)' \
+        "$path"
+}
+
+reject_dirty_floorplan_log() {
+    local name=$1 path=$2
+    if floorplan_log_clean "$path"; then
+        return 0
+    fi
+    echo "[$CIRCUIT/$name] floorplan log contains an explicit error marker" >&2
+    grep -nE \
+        '(\[ERROR([[:space:]]|\])|(^|[[:space:]])ERROR[[:space:]]|command failed:|^[[:space:]]*Error:)' \
+        "$path" >&2 || true
+    return 1
+}
+
+# Some circuit baselines need a larger symmetric macro halo to make PDN
+# channel repair feasible. Candidate manifests retain a single-token,
+# unambiguous argument, while GNU Make expects MACRO_PLACE_HALO to contain
+# two whitespace-separated values. Translate the recorded PPAPlace argument
+# only at the Make boundary.
+translate_make_args() {
+    local argument value
+    translated_make_args=()
+    for argument in "$@"; do
+        case "$argument" in
+            PPAPLACE_MACRO_HALO=*)
+                value=${argument#*=}
+                if [[ ! "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
+                   [[ "$value" == 0 || "$value" == 0.0 ]]; then
+                    echo "Invalid PPAPLACE_MACRO_HALO: $value" >&2
+                    return 2
+                fi
+                translated_make_args+=(
+                    "MACRO_PLACE_HALO=$value $value")
+                ;;
+            PPAPLACE_MACRO_CHANNEL=*)
+                value=${argument#*=}
+                if [[ ! "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
+                   [[ "$value" == 0 || "$value" == 0.0 ]]; then
+                    echo "Invalid PPAPLACE_MACRO_CHANNEL: $value" >&2
+                    return 2
+                fi
+                translated_make_args+=(
+                    "MACRO_PLACE_CHANNEL=$value $value")
+                ;;
+            *)
+                translated_make_args+=("$argument")
+                ;;
+        esac
+    done
+}
+
+# The expensive 2_1 timing-repair floorplan and random 2_2 IO placement do
+# not read any RTLMP_* sweep variables; those are consumed only by
+# 2_3_floorplan_macro.  Build those invariant dependencies once, then copy
+# their ODB/SDC products into each candidate variant.  This both holds the
+# non-weight inputs fixed and avoids repeating hours of identical work.
+need_base=0
+for entry in "${CANDIDATES[@]}"; do
+    read -r -a parts <<<"$entry"
+    name=${parts[0]}
+    make_args=("${parts[@]:1}")
+    translate_make_args "${make_args[@]}"
+    effective_make_args=("${translated_make_args[@]}")
+    if [[ ! "$name" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+        echo "Unsafe candidate name: $name" >&2
+        exit 2
+    fi
+    if ! candidate_complete "$name" "${make_args[*]}"; then
+        need_base=1
+    fi
+done
+
+if (( need_base )); then
+    cleanup_base
+    seed_from_shared_synthesis "$base_result" "$base_log" "$base_object"
+    timeout --kill-after=60s "${FLOORPLAN_TIMEOUT:-21600}" \
+        make -C "$FLOW_DIR" NUM_CORES="${NUM_CORES:-4}" \
+        DESIGN_CONFIG="$CONFIG" FLOW_VARIANT="$base_variant" \
+        2_2_floorplan_io \
+        >"$OUTPUT_DIR/.shared_floorplan_base.log" 2>&1
+    for required in 2_1_floorplan.odb 2_1_floorplan.sdc \
+                    2_2_floorplan_io.odb; do
+        if [[ ! -s "$base_result/$required" ]]; then
+            echo "Missing shared floorplan-base file: $base_result/$required" >&2
+            exit 1
+        fi
+    done
+fi
+
+for entry in "${CANDIDATES[@]}"; do
+    read -r -a parts <<<"$entry"
+    name=${parts[0]}
+    make_args=("${parts[@]:1}")
+    translate_make_args "${make_args[@]}"
+    effective_make_args=("${translated_make_args[@]}")
+    if [[ ! "$name" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+        echo "Unsafe candidate name: $name" >&2
+        exit 2
+    fi
+    if candidate_complete "$name" "${make_args[*]}"; then
+        echo "[$CIRCUIT/$name] reusing complete screened floorplan"
+        continue
+    fi
+    rm -f -- "$OUTPUT_DIR/$name.args" "$OUTPUT_DIR/$name.def" \
+        "$OUTPUT_DIR/$name.floorplan.log"
+    variant="screen_${name}"
+    current_result="$FLOW_DIR/results/nangate45/$DESIGN_NICKNAME/$variant"
+    current_log="$FLOW_DIR/logs/nangate45/$DESIGN_NICKNAME/$variant"
+    current_report="$FLOW_DIR/reports/nangate45/$DESIGN_NICKNAME/$variant"
+    current_object="$FLOW_DIR/objects/nangate45/$DESIGN_NICKNAME/$variant"
+    echo "[$CIRCUIT/$name] screening floorplan"
+    cleanup_current
+    seed_from_shared_synthesis \
+        "$current_result" "$current_log" "$current_object"
+    for file in 2_1_floorplan.odb 2_1_floorplan.sdc \
+                2_2_floorplan_io.odb; do
+        cp -a "$base_result/$file" "$current_result/$file"
+    done
+
+    printf '%s\n' "${make_args[*]}" >"$OUTPUT_DIR/$name.args"
+    printf '[%s/%s] recorded make args: %s\n' \
+        "$CIRCUIT" "$name" "${make_args[*]}" \
+        >"$OUTPUT_DIR/$name.floorplan.log"
+    printf '[%s/%s] effective make args: %s\n' \
+        "$CIRCUIT" "$name" "${effective_make_args[*]}" \
+        >>"$OUTPUT_DIR/$name.floorplan.log"
+    # Hier-RTLMP on mor1kx/ariane can legitimately need well over two hours
+    # for the base floorplan plus macro placement.  Keep the standalone
+    # helper's default consistent with the full fidelity workflow.
+    timeout --kill-after=60s "${FLOORPLAN_TIMEOUT:-21600}" make -C "$FLOW_DIR" \
+        NUM_CORES="${NUM_CORES:-4}" DESIGN_CONFIG="$CONFIG" \
+        FLOW_VARIANT="$variant" "${effective_make_args[@]}" floorplan \
+        >>"$OUTPUT_DIR/$name.floorplan.log" 2>&1
+    reject_dirty_floorplan_log "$name" \
+        "$OUTPUT_DIR/$name.floorplan.log"
+
+    odb="$current_result/2_floorplan.odb"
+    [[ -s "$odb" ]] || {
+        echo "Missing floorplan ODB for $name: $odb" >&2
+        exit 1
+    }
+    ODB_FILE="$odb" DEF_FILE="$OUTPUT_DIR/$name.def" \
+        "$OPENROAD_EXE" -exit -no_init "$FLOW_DIR/scripts/write_def.tcl" \
+        >>"$OUTPUT_DIR/$name.floorplan.log" 2>&1
+    reject_dirty_floorplan_log "$name" \
+        "$OUTPUT_DIR/$name.floorplan.log"
+    [[ -s "$OUTPUT_DIR/$name.def" ]] || {
+        echo "Missing exported floorplan DEF for $name" >&2
+        exit 1
+    }
+    echo "[$CIRCUIT/$name] floorplan DEF complete"
+    cleanup_current
+    current_result=
+    current_log=
+    current_report=
+    current_object=
+done
+cleanup_base
+trap - EXIT
+
+set +e
+"${CONDA_EXE:-$HOME/miniconda3/bin/conda}" run --no-capture-output -n "${DREAMPLACE_CONDA_ENV:-dreamplace}" \
+    python "$PPAPLACE_ROOT/scripts/summarize_rtlmp_screen.py" \
+    --circuit "$CIRCUIT" \
+    --benchmark_root "${CHIPBENCH_DATASET_ROOT:-$HOME/opt/ChiPBench/dataset/data}" \
+    --screen_dir "$OUTPUT_DIR"
+summary_status=$?
+set -e
+
+if (( summary_status != 0 )); then
+    # A one-candidate directory is a valid diagnostic probe even though it
+    # cannot, by itself, pass the summary's cross-placement mobility gates.
+    # Accept only a complete, internally consistent one-row manifest; all
+    # multi-candidate screens retain the original fail-closed behavior.
+    if (( ${#CANDIDATES[@]} != 1 )) || ! python3 - \
+            "$OUTPUT_DIR/screen_manifest.json" "${CANDIDATES[0]%% *}" <<'PY'
+import json
+import os
+import sys
+
+manifest_path, expected_name = sys.argv[1:]
+if not os.path.isfile(manifest_path):
+    raise SystemExit(1)
+with open(manifest_path, encoding='utf-8') as stream:
+    manifest = json.load(stream)
+candidates = manifest.get('candidates')
+if (
+    manifest.get('candidate_count') != 1
+    or not isinstance(candidates, list)
+    or len(candidates) != 1
+    or candidates[0].get('config') != expected_name
+    or manifest.get('all_floorplan_logs_clean') is not True
+):
+    raise SystemExit(1)
+for suffix in ('.args', '.def', '.floorplan.log'):
+    path = os.path.join(
+        os.path.dirname(manifest_path), expected_name + suffix)
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        raise SystemExit(1)
+PY
+    then
+        exit "$summary_status"
+    fi
+    echo "[$CIRCUIT/${CANDIDATES[0]%% *}] accepted complete single-candidate diagnostic"
+fi

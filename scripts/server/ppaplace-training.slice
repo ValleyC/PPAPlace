@@ -1,0 +1,8 @@
+[Unit]
+Description=PPAPlace bounded aggregate training-label workload
+
+[Slice]
+CPUWeight=20
+IOWeight=20
+MemoryHigh=48G
+MemoryMax=56G

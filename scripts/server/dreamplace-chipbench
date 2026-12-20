@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+root="${DREAMPLACE_ROOT:-$HOME/opt/DREAMPlace}"
+conda_exe="${CONDA_EXE:-$HOME/miniconda3/bin/conda}"
+conda_env="${DREAMPLACE_CONDA_ENV:-dreamplace}"
+export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+exec "$conda_exe" run --no-capture-output -n "$conda_env" \
+    python "$root/dreamplace/Placer.py" "$@"

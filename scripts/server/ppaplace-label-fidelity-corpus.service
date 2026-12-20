@@ -1,0 +1,25 @@
+[Unit]
+Description=PPAPlace resumable label-fidelity corpus
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=%h/Code/PPAPlace/scripts/server/run-label-fidelity-corpus
+
+[Service]
+Type=simple
+Environment=MAX_PARALLEL=8
+Environment=NUM_CORES=4
+Environment=FIDELITY_CIRCUIT_ATTEMPTS=5
+Environment=FIDELITY_RETRY_DELAY_SECONDS=300
+ExecStart=/usr/bin/bash %h/Code/PPAPlace/scripts/server/run-label-fidelity-corpus %h/experiments/ppaplace/reproduction/label_fidelity/raw
+Nice=8
+CPUWeight=50
+MemoryHigh=14G
+MemoryMax=18G
+OOMPolicy=stop
+Restart=on-failure
+RestartSec=300
+StandardOutput=append:%h/experiments/ppaplace/reproduction/label_fidelity_corpus.log
+StandardError=inherit
+
+[Install]
+WantedBy=default.target

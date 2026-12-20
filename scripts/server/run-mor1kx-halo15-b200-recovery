@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# Resume the clean MOR1KX halo-15 exact-20 screen after an interrupted boot.
+#
+# This is a recovery-only producer. It never patches the workflow or promotes
+# the resulting screen into production. Promotion remains gated on the
+# immutable exact-20 certificate emitted at the end of this script.
+
+set -euo pipefail
+
+reproduction_root=${1:-"$HOME/experiments/ppaplace/reproduction"}
+repo_root=${PPAPLACE_ROOT:-"$HOME/Code/PPAPlace"}
+fidelity_root="$reproduction_root/label_fidelity"
+source_dir="$fidelity_root/probes/mor1kx_boundlo_halo15_probe_20260729T234700Z"
+snapshot_root="$fidelity_root/audit_snapshots"
+state_dir="$reproduction_root/.state"
+prefix_certificate="$snapshot_root/operator_mor1kx_operator_mor1kx_halo15_clean_prefix8_20260730T152500Z_20260730T152415Z/operator_manifest.json"
+outline30_certificate="$snapshot_root/operator_mor1kx_operator_mor1kx_outline30_halo15_combined11_threads1_retry_20260731T015300Z_20260731T015249Z/operator_manifest.json"
+benchmark_root="${CHIPBENCH_DATASET_ROOT:-$HOME/opt/ChiPBench/dataset/data}"
+audit_python="${AUDIT_PYTHON:-$HOME/miniconda3/envs/dreamplace/bin/python}"
+minimum_available_kb=${MOR1KX_RECOVERY_MIN_AVAILABLE_KB:-33554432}
+# SciPy imports OpenBLAS through the screen summarizer.  Keep that helper
+# single-threaded so a busy 80-core server cannot exhaust this unit's task
+# limit while certifying an otherwise valid exact-20 screen.
+export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1}
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
+export MKL_NUM_THREADS=${MKL_NUM_THREADS:-1}
+export NUMEXPR_NUM_THREADS=${NUMEXPR_NUM_THREADS:-1}
+
+mkdir -p "$state_dir" "$source_dir" "$snapshot_root"
+exec 9>"$state_dir/mor1kx_halo15_b200_recovery.lock"
+if ! flock -n 9; then
+    echo "MOR1KX halo-15 boundary-200 recovery is already supervised"
+    exit 0
+fi
+
+# A manually launched isolated recovery may still be running on the current
+# boot. The enabled recovery service must not duplicate it.
+if systemctl --user list-units \
+        'ppaplace-mor1kx-halo15-full-recovery-b200-*.service' \
+        --state=running --no-legend 2>/dev/null | grep -q .; then
+    echo "An isolated MOR1KX halo-15 boundary-200 recovery is already active"
+    exit 0
+fi
+
+certificate_passes() {
+    python3 - "$snapshot_root" <<'PY'
+import glob
+import json
+import os
+import sys
+
+root = sys.argv[1]
+patterns = (
+    'operator_mor1kx_*halo15*b200*exact20*',
+    'operator_mor1kx_*halo15*boundary200*exact20*',
+)
+for pattern in patterns:
+    for directory in glob.glob(os.path.join(root, pattern)):
+        path = os.path.join(directory, 'operator_manifest.json')
+        try:
+            with open(path, encoding='utf-8') as stream:
+                report = json.load(stream)
+        except (OSError, ValueError):
+            continue
+        checks = report.get('checks', {})
+        configs = report.get('configs', [])
+        if (
+            report.get('passed') is True
+            and len(configs) == 20
+            and len(set(configs)) == 20
+            and checks
+            and all(value is True for value in checks.values())
+        ):
+            print(path)
+            raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+validate_prefix_certificate() {
+    python3 - "$prefix_certificate" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding='utf-8') as stream:
+    report = json.load(stream)
+expected = [
+    'wt_default',
+    'wt_wl_1',
+    'wt_wl_3',
+    'wt_wl_lo',
+    'wt_wl_30',
+    'wt_wl_300',
+    'wt_wl_hi',
+    'wt_bound_lo',
+]
+checks = report.get('checks', {})
+if not (
+    report.get('passed') is True
+    and report.get('configs') == expected
+    and checks
+    and all(value is True for value in checks.values())
+):
+    raise SystemExit('immutable MOR1KX halo-15 prefix certificate failed')
+PY
+}
+
+validate_outline30_certificate() {
+    python3 - "$outline30_certificate" "$source_dir" <<'PY'
+import hashlib
+import json
+import os
+import stat
+import sys
+
+certificate_path, source_dir = sys.argv[1:]
+expected_configs = [
+    'wt_default',
+    'wt_wl_1',
+    'wt_wl_3',
+    'wt_wl_lo',
+    'wt_wl_30',
+    'wt_wl_300',
+    'wt_wl_hi',
+    'wt_bound_hi',
+    'wt_bound_lo',
+    'wt_outline_hi',
+    'wt_outline_lo',
+]
+expected_hashes = {
+    'args':
+        '70822c8c140fc0c514bfc54ddd40f35227a659f4ae68d7e7866c49dd6569215e',
+    'def':
+        '9b7f34177fcdfb6906f395ecc513ca27a5f655d89c8989037abe1a39426fc2b8',
+    'floorplan.log':
+        'da5bd34093b9bb712900bf8fd09393a0eb882d47239db7e42c39003c26e46c28',
+}
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+if (
+    not os.path.isfile(certificate_path)
+    or os.path.islink(certificate_path)
+    or stat.S_IMODE(os.stat(certificate_path).st_mode) != 0o444
+    or sha256(certificate_path)
+       != '0f1090c76184670940005d12a201ec8add1a3d86fbf0c6d8892fd3ebac8250c0'
+):
+    raise SystemExit('immutable MOR1KX outline-30 certificate identity failed')
+with open(certificate_path, encoding='utf-8') as stream:
+    report = json.load(stream)
+checks = report.get('checks', {})
+if not (
+    report.get('passed') is True
+    and report.get('configs') == expected_configs
+    and checks
+    and all(value is True for value in checks.values())
+):
+    raise SystemExit('immutable MOR1KX outline-30 certificate failed')
+screen = report.get('screen_manifest', {})
+screen_path = screen.get('path')
+if not (
+    screen.get('summarizer_exit_code') == 0
+    and screen.get('final_exact20_style_gate_passed') is True
+    and isinstance(screen_path, str)
+    and os.path.isfile(screen_path)
+    and sha256(screen_path) == screen.get('sha256')
+):
+    raise SystemExit('MOR1KX outline-30 screen certificate failed')
+with open(screen_path, encoding='utf-8') as stream:
+    summary = json.load(stream)
+if not (
+    summary.get('passed') is True
+    and summary.get('candidate_count') == 11
+    and summary.get('unique_macro_placement_count') == 11
+    and summary.get('unique_macro_position_count') == 11
+    and summary.get('fixed_coordinate_macro_count') == 0
+    and summary.get('tolerant_fixed_coordinate_macro_count') == 0
+    and summary.get('individual_macro_mobility_passed') is True
+    and summary.get('all_floorplan_logs_clean') is True
+):
+    raise SystemExit('MOR1KX outline-30 mobility certificate failed')
+for suffix, expected_hash in expected_hashes.items():
+    path = os.path.join(source_dir, f'wt_outline_lo.{suffix}')
+    if not os.path.isfile(path) or sha256(path) != expected_hash:
+        raise SystemExit(
+            f'MOR1KX outline-30 recovery source mismatch: {suffix}')
+PY
+}
+
+audit_exact20() {
+    local stamp
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    nice -n 19 ionice -c3 "$audit_python" \
+        "$repo_root/scripts/audit_rtlmp_screen_prefix.py" \
+        --circuit mor1kx \
+        --benchmark_root "$benchmark_root" \
+        --source_dir "$source_dir" \
+        --snapshot_root "$snapshot_root" \
+        --prefix_name "operator_mor1kx_halo15_b200_exact20_recovery_$stamp" \
+        --configs \
+        wt_default wt_wl_1 wt_wl_3 wt_wl_lo wt_wl_30 wt_wl_300 \
+        wt_wl_hi wt_bound_hi wt_bound_lo wt_outline_hi wt_outline_lo \
+        wt_dead_hi wt_dead_lo wt_area_wl wt_wl_bound wt_compact \
+        wt_spread wt_wl_notch wt_bound_outline wt_all_lo \
+        --wait_seconds 0 \
+        --poll_seconds 1 \
+        --stability_seconds 15
+}
+
+validate_prefix_certificate
+validate_outline30_certificate
+if certificate_passes; then
+    echo "A passing MOR1KX halo-15 boundary-200 exact-20 certificate exists"
+    exit 0
+fi
+
+# A complete screen may have been published just before a reboot but not yet
+# frozen by the watcher. Audit it before considering any regeneration.
+if [[ -s "$source_dir/screen_manifest.json" ]]; then
+    audit_exact20
+    exit 0
+fi
+
+while :; do
+    available_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    printf 'gate_check=%s available_kb=%s required_kb=%s\n' \
+        "$(date --iso-8601=seconds)" "$available_kb" "$minimum_available_kb"
+    if [[ "$available_kb" =~ ^[0-9]+$ ]] &&
+       (( available_kb >= minimum_available_kb )); then
+        break
+    fi
+    sleep 60
+done
+
+export PPAPLACE_ROOT="$repo_root"
+export NUM_CORES=${NUM_CORES:-4}
+export SCREEN_BASE_VARIANT=${SCREEN_BASE_VARIANT:-screen_mor1kx_halo15_b200_recovery_base}
+
+"$repo_root/scripts/server/screen-rtlmp-floorplans" \
+    mor1kx "$fidelity_root/raw" "$source_dir" \
+    'wt_default PPAPLACE_MACRO_HALO=15' \
+    'wt_wl_1 RTLMP_WIRELENGTH_WT=1 PPAPLACE_MACRO_HALO=15' \
+    'wt_wl_3 RTLMP_WIRELENGTH_WT=3 PPAPLACE_MACRO_HALO=15' \
+    'wt_wl_lo RTLMP_WIRELENGTH_WT=10 PPAPLACE_MACRO_HALO=15' \
+    'wt_wl_30 RTLMP_WIRELENGTH_WT=30 PPAPLACE_MACRO_HALO=15' \
+    'wt_wl_300 RTLMP_WIRELENGTH_WT=300 PPAPLACE_MACRO_HALO=15' \
+    'wt_wl_hi RTLMP_WIRELENGTH_WT=1000 PPAPLACE_MACRO_HALO=15' \
+    'wt_bound_hi RTLMP_BOUNDARY_WT=200 PPAPLACE_MACRO_HALO=15' \
+    'wt_bound_lo RTLMP_BOUNDARY_WT=5 PPAPLACE_MACRO_HALO=15' \
+    'wt_outline_hi RTLMP_OUTLINE_WT=1000 PPAPLACE_MACRO_HALO=15' \
+    'wt_outline_lo RTLMP_OUTLINE_WT=30 PPAPLACE_MACRO_HALO=15' \
+    'wt_dead_hi RTLMP_DEAD_SPACE=0.80 RTLMP_OUTLINE_WT=30 PPAPLACE_MACRO_HALO=15' \
+    'wt_dead_lo RTLMP_DEAD_SPACE=0.01 PPAPLACE_MACRO_HALO=15' \
+    'wt_area_wl RTLMP_AREA_WT=1 RTLMP_WIRELENGTH_WT=1000 PPAPLACE_MACRO_HALO=15' \
+    'wt_wl_bound RTLMP_BOUNDARY_WT=20 PPAPLACE_MACRO_HALO=15' \
+    'wt_compact RTLMP_BOUNDARY_WT=50 PPAPLACE_MACRO_HALO=15' \
+    'wt_spread RTLMP_BOUNDARY_WT=100 PPAPLACE_MACRO_HALO=15' \
+    'wt_wl_notch RTLMP_OUTLINE_WT=100 PPAPLACE_MACRO_HALO=15' \
+    'wt_bound_outline RTLMP_OUTLINE_WT=300 PPAPLACE_MACRO_HALO=15' \
+    'wt_all_lo RTLMP_DEAD_SPACE=0.50 RTLMP_OUTLINE_WT=30 PPAPLACE_MACRO_HALO=15'
+
+audit_exact20

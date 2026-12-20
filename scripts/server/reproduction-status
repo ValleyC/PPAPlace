@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=${1:-$HOME/experiments/ppaplace/reproduction}
+training="$root/training_data"
+fidelity="$root/label_fidelity/raw"
+training_circuits=(bp_fe bp_be12 isa_npu bp_multi or1200 swerv_wrapper43 vga_lcd ethernet dft68 mor1kx)
+fidelity_circuits=(bp_be bp_fe bp_be12 isa_npu swerv vga_lcd ethernet dft68 mor1kx ariane133)
+
+echo "PPAPlace reproduction status at $(date -u +%FT%TZ)"
+echo
+content_certified_total=0
+tensor_certified_total=0
+printf '%-18s %8s %8s %8s %8s %8s %8s %12s %11s\n' \
+    circuit dp_raw dp_zst dp_total dp_failed grt_json selected \
+    content_cert tensor_cert
+for circuit in "${training_circuits[@]}"; do
+    dir="$training/$circuit"
+    dp_raw=$({ find "$dir" -maxdepth 1 -type f -name 'cfg_*_final.def' \
+        2>/dev/null || true; } | wc -l)
+    dp_zst=$({ find "$dir" -maxdepth 1 -type f \
+        -name 'cfg_*_final.def.zst' 2>/dev/null || true; } | wc -l)
+    dp_total=$((dp_raw + dp_zst))
+    if [[ -f "$dir/generation_status.json" ]]; then
+        dp_failed=$(grep -c '"status": ".*_failed"' "$dir/generation_status.json" || true)
+    else
+        dp_failed=0
+    fi
+    grt_json=$({ find "$dir/grt_jsons" -maxdepth 1 -type f \
+        -name '*_grt.json' 2>/dev/null || true; } | wc -l)
+    if [[ -f "$dir/selected_manifest.json" ]]; then
+        selected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["selected_count"])' \
+            "$dir/selected_manifest.json" 2>/dev/null || echo '?')
+    else
+        selected=0
+    fi
+    content_cert=0
+    content_count_marker="$root/.state/live_training_audit.$circuit.count"
+    content_signature_marker="$root/.state/live_training_audit.$circuit.signature"
+    if [[ -s "$content_count_marker" && -s "$content_signature_marker" ]]; then
+        content_cert=$(<"$content_count_marker")
+        [[ "$content_cert" =~ ^[0-9]+$ ]] || content_cert='?'
+    fi
+    tensor_cert=0
+    tensor_count_marker="$root/.state/live_training_tensor_audit.$circuit.count"
+    tensor_signature_marker="$root/.state/live_training_tensor_audit.$circuit.signature"
+    if [[ -s "$tensor_count_marker" && -s "$tensor_signature_marker" ]]; then
+        tensor_cert=$(<"$tensor_count_marker")
+        [[ "$tensor_cert" =~ ^[0-9]+$ ]] || tensor_cert='?'
+    fi
+    [[ "$content_cert" == '?' ]] ||
+        content_certified_total=$((content_certified_total + content_cert))
+    [[ "$tensor_cert" == '?' ]] ||
+        tensor_certified_total=$((tensor_certified_total + tensor_cert))
+    printf '%-18s %8s %8s %8s %8s %8s %8s %12s %11s\n' "$circuit" \
+        "$dp_raw" "$dp_zst" "$dp_total" "$dp_failed" "$grt_json" "$selected" \
+        "$content_cert" "$tensor_cert"
+done
+printf 'training_certified_totals content=%s tensor=%s target=5000\n' \
+    "$content_certified_total" "$tensor_certified_total"
+
+echo
+printf '%-18s %10s %13s %8s\n' \
+    circuit success_mf synth_current failed
+for circuit in "${fidelity_circuits[@]}"; do
+    dir="$fidelity/$circuit"
+    read -r success current failed < <(python3 - "$dir" "$circuit" <<'PY'
+import glob
+import hashlib
+import json
+import os
+import sys
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+root, circuit = sys.argv[1:]
+success = 0
+current = 0
+failed = set()
+try:
+    shared = json.load(open(
+        os.path.join(root, '_shared_synthesis', 'manifest.json'),
+        encoding='utf-8'))
+    shared_log = shared.get('files', {}).get('1_1_yosys.log', {})
+    shared_hash = shared_log.get('sha256')
+    shared_log_path = os.path.join(
+        root, '_shared_synthesis', '1_1_yosys.log')
+    if (
+        shared.get('status') != 'success'
+        or shared.get('scope') != 'shared_synthesis'
+        or shared.get('circuit') != circuit
+        or not isinstance(shared_hash, str)
+        or len(shared_hash) != 64
+        or not os.path.isfile(shared_log_path)
+        or os.path.getsize(shared_log_path) != shared_log.get('bytes')
+        or sha256(shared_log_path) != shared_hash
+    ):
+        shared_hash = None
+except Exception:
+    shared_hash = None
+for config_root in glob.glob(os.path.join(root, 'wt_*')):
+    config = os.path.basename(config_root)
+    if os.path.isfile(os.path.join(config_root, 'failed_stage.txt')):
+        failed.add(config)
+    try:
+        manifest = json.load(open(
+            os.path.join(config_root, 'manifest.json'),
+            encoding='utf-8'))
+    except Exception:
+        continue
+    if manifest.get('status') == 'failed':
+        failed.add(config)
+        continue
+    if (
+        manifest.get('status') != 'success'
+        or manifest.get('circuit') != circuit
+        or manifest.get('config') != config
+    ):
+        continue
+    success += 1
+    config_hash = manifest.get('files', {}).get(
+        'logs/1_1_yosys.log', {}).get('sha256')
+    if (
+        isinstance(shared_hash, str)
+        and len(shared_hash) == 64
+        and config_hash == shared_hash
+    ):
+        current += 1
+print(success, current, len(failed))
+PY
+)
+    printf '%-18s %10s %13s %8s\n' \
+        "$circuit" "$success" "$current" "$failed"
+done
+
+echo
+printf 'generator='; pgrep -af 'run-training-corpus' | grep -v reproduction-status || true
+printf 'labeler='; pgrep -af 'run-training-labels' | grep -v reproduction-status || true
+printf 'fidelity='; pgrep -af 'run-label-fidelity-corpus' | grep -v reproduction-status || true
+printf 'preflight='; pgrep -af 'run-fidelity-preflight-queue' | grep -v reproduction-status || true
+printf 'finalizer='; pgrep -af 'run-reproduction-finalizer' | grep -v reproduction-status || true
+printf 'watchdog='; pgrep -af 'run-reproduction-watchdog' | grep -v reproduction-status || true
+if [[ -f "$root/.state/reproduction_finalizer.done" ]]; then
+    echo "finalizer_state=complete"
+elif [[ -f "$root/.state/reproduction_finalizer.failed" ]]; then
+    printf 'finalizer_state=failed '; cat "$root/.state/reproduction_finalizer.failed"
+elif pgrep -f 'run-reproduction-finalizer' >/dev/null; then
+    echo "finalizer_state=waiting"
+else
+    echo "finalizer_state=absent"
+fi
+if [[ -f "$root/.state/reproduction_watchdog.done" ]]; then
+    echo "watchdog_state=complete"
+elif pgrep -f 'run-reproduction-watchdog' >/dev/null; then
+    echo "watchdog_state=monitoring"
+else
+    echo "watchdog_state=absent"
+fi
+if [[ -f "$root/label_fidelity/.state/fidelity_preflight_queue.done" ]]; then
+    echo "preflight_state=complete"
+elif pgrep -f 'run-fidelity-preflight-queue' >/dev/null; then
+    echo "preflight_state=running"
+else
+    echo "preflight_state=absent"
+fi
+printf 'dreamplace_generators='; pgrep -fc 'scripts/generate_data.py' || true
+printf 'dreamplace_placer_processes='; pgrep -fc 'dreamplace/Placer.py' || true
+printf 'openroad_processes='; pgrep -c openroad || true
+df -h /home | tail -n 1
+free -h | sed -n '2,3p'
+nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader

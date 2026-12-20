@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+root="${OPENROAD_CHIPBENCH_ROOT:-$HOME/opt/openroad-chipbench}"
+package="${OPENROAD_CHIPBENCH_PACKAGE_ROOT:-$root/extract/openroad_2.0-17198-g8396d0866_amd64-ubuntu-22.04.deb}"
+apt_lib="$root/apt-runtime/extract/usr/lib/x86_64-linux-gnu"
+or_tools_lib="$package/opt/or-tools/lib"
+compat_lib="${KLAYOUT_CHIPBENCH_ROOT:-$HOME/opt/klayout-0.28.8}/runtime/usr/lib/x86_64-linux-gnu"
+cuda_lib="${CUDA_LIBRARY_DIR:-/usr/local/cuda/lib64}"
+
+export LD_LIBRARY_PATH="$apt_lib:$or_tools_lib:$compat_lib:$cuda_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$package/usr/bin/openroad" "$@"

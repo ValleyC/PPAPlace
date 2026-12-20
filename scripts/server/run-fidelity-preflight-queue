@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=${PPAPLACE_ROOT:-$HOME/Code/PPAPlace}
+output_root=${1:-$HOME/experiments/ppaplace/reproduction/label_fidelity/raw}
+poll_seconds=${PREFLIGHT_POLL_SECONDS:-60}
+attempts=${PREFLIGHT_CIRCUIT_ATTEMPTS:-3}
+retry_seconds=${PREFLIGHT_RETRY_SECONDS:-300}
+min_available_kb=${PREFLIGHT_MIN_AVAILABLE_KB:-20971520}
+state_dir="$(dirname "$output_root")/.state"
+screen_root="$(dirname "$output_root")/screens"
+circuits=(vga_lcd ethernet dft68 mor1kx ariane133)
+
+for value in "$poll_seconds" "$retry_seconds" "$min_available_kb"; do
+    [[ $value =~ ^[0-9]+$ ]] || {
+        echo "Polling, retry, and memory values must be nonnegative integers." >&2
+        exit 2
+    }
+done
+(( poll_seconds > 0 )) || {
+    echo "PREFLIGHT_POLL_SECONDS must be positive." >&2
+    exit 2
+}
+[[ $attempts =~ ^[1-9][0-9]*$ ]] || {
+    echo "PREFLIGHT_CIRCUIT_ATTEMPTS must be a positive integer." >&2
+    exit 2
+}
+
+mkdir -p "$state_dir" "$screen_root"
+pid_file="$state_dir/fidelity_preflight_queue.pid"
+lock_file="$state_dir/fidelity_preflight_queue.lock"
+done_file="$state_dir/fidelity_preflight_queue.done"
+
+if [[ -s $pid_file ]]; then
+    old_pid=$(<"$pid_file")
+    if [[ $old_pid =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null &&
+       tr '\0' ' ' <"/proc/$old_pid/cmdline" |
+           grep -q 'run-fidelity-preflight-queue'; then
+        echo "Fidelity preflight queue is already running: PID $old_pid" >&2
+        exit 3
+    fi
+fi
+
+exec 9>"$lock_file"
+if ! flock -n 9; then
+    echo "Fidelity preflight queue lock is already held." >&2
+    exit 3
+fi
+printf '%s\n' "$$" >"$pid_file"
+cleanup_pid() {
+    local rc=$?
+    if [[ -f $pid_file ]] && [[ $(<"$pid_file") == "$$" ]]; then
+        rm -f "$pid_file"
+    fi
+    return "$rc"
+}
+trap cleanup_pid EXIT
+
+log_event() {
+    printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"
+}
+
+screen_complete() {
+    local circuit=$1
+    python3 - "$screen_root/${circuit}_production20/screen_manifest.json" \
+        "$circuit" <<'PY' >/dev/null 2>&1
+import json
+import sys
+
+path, circuit = sys.argv[1:]
+report = json.load(open(path, encoding='utf-8'))
+rows = report.get('candidates', [])
+assert report.get('circuit') == circuit
+assert report.get('passed') is True
+assert report.get('candidate_count') == 20
+assert report.get('unique_def_count') == 20
+assert report.get('unique_macro_placement_count') == 20
+assert report.get('unique_macro_position_count') == 20
+assert report.get('fixed_coordinate_macro_count') == 0
+assert report.get('tolerant_fixed_coordinate_macro_count') == 0
+assert report.get('position_identity_tolerance') == 1e-3
+assert report.get(
+    'minimum_individual_macro_tolerant_unique_fraction', 0) >= 0.25
+assert report.get('individual_macro_mobility_passed') is True
+assert report.get('all_floorplan_logs_clean') is True
+assert report.get('floorplan_error_configuration_count') == 0
+assert report.get('floorplan_error_configurations') == []
+assert len(rows) == 20
+assert len({row.get('config') for row in rows}) == 20
+assert all(
+    row.get('floorplan_clean') is True
+    and row.get('floorplan_error_markers') == []
+    for row in rows
+)
+PY
+}
+
+wait_for_process() {
+    local circuit=$1
+    local pattern="scripts/label_fidelity.sh $circuit $output_root"
+    while pgrep -f "$pattern" >/dev/null; do
+        log_event "waiting for existing fidelity process circuit=$circuit"
+        sleep "$poll_seconds" 9>&-
+    done
+}
+
+wait_for_memory() {
+    local available
+    while :; do
+        available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+        if [[ $available =~ ^[0-9]+$ ]] &&
+           (( available >= min_available_kb )); then
+            return 0
+        fi
+        log_event "waiting for preflight memory available_kb=${available:-unknown} required_kb=$min_available_kb"
+        sleep "$poll_seconds" 9>&-
+    done
+}
+
+# A separately launched SweRV preflight may still be filling its 20-entry
+# screen. Keep this queue strictly single-preflight even though SweRV is not
+# one of the remaining circuits below.
+wait_for_process swerv
+
+overall=0
+for circuit in "${circuits[@]}"; do
+    if screen_complete "$circuit"; then
+        log_event "preflight already sealed circuit=$circuit"
+        continue
+    fi
+    complete=0
+    for ((attempt=1; attempt<=attempts; attempt++)); do
+        wait_for_process "$circuit"
+        wait_for_memory
+        log_event "starting preflight circuit=$circuit attempt=$attempt/$attempts"
+        if env PPAPLACE_ROOT="$repo" FIDELITY_PREFLIGHT_ONLY=1 \
+                KEEP_FLOW_ARTIFACTS=1 \
+                bash "$repo/scripts/label_fidelity.sh" \
+                "$circuit" "$output_root" 1 2 9>&- &&
+           screen_complete "$circuit"; then
+            complete=1
+            log_event "preflight sealed circuit=$circuit"
+            break
+        fi
+        log_event "preflight attempt failed circuit=$circuit attempt=$attempt/$attempts"
+        if (( attempt < attempts )); then
+            sleep "$retry_seconds" 9>&-
+        fi
+    done
+    if (( complete == 0 )); then
+        overall=1
+        log_event "preflight remains incomplete circuit=$circuit"
+    fi
+done
+
+if (( overall != 0 )); then
+    exit "$overall"
+fi
+date -u +%FT%TZ >"$done_file"
+log_event "all queued fidelity preflights sealed"

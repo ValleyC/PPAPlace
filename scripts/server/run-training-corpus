@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=${PPAPLACE_ROOT:-$HOME/Code/PPAPlace}
+output_root=${1:-$HOME/experiments/ppaplace/reproduction/training_data}
+state_dir="$output_root/.state"
+archive_candidates=${ARCHIVE_CANDIDATES:-0}
+archive_jobs=${ARCHIVE_JOBS:-4}
+diversity_jobs=${DIVERSITY_JOBS:-4}
+requested_jobs=${DREAMPLACE_JOBS:-4}
+poll_seconds=${GENERATOR_POLL_SECONDS:-60}
+generation_attempts=${GENERATION_ATTEMPTS:-5}
+generation_retry_delay=${GENERATION_RETRY_DELAY_SECONDS:-30}
+circuits=(bp_fe bp_be12 isa_npu bp_multi or1200 swerv_wrapper43 vga_lcd ethernet dft68 mor1kx)
+mkdir -p "$output_root" "$state_dir"
+if (( requested_jobs < 1 || archive_jobs < 1 || diversity_jobs < 1
+      || generation_attempts < 1 || generation_retry_delay < 0 )); then
+    echo "Job counts and GENERATION_ATTEMPTS must be at least 1; GENERATION_RETRY_DELAY_SECONDS must be nonnegative." >&2
+    exit 2
+fi
+
+runner_pid_file="$state_dir/training_corpus.pid"
+runner_lock_file="$state_dir/training_corpus.lock"
+if [[ -s "$runner_pid_file" ]]; then
+    old_pid=$(<"$runner_pid_file")
+    if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null &&
+       tr '\0' ' ' <"/proc/$old_pid/cmdline" |
+           grep -q 'run-training-corpus'; then
+        echo "Training-corpus supervisor is already running: PID $old_pid" >&2
+        exit 3
+    fi
+fi
+exec 9>"$runner_lock_file"
+if ! flock -n 9; then
+    echo "Training-corpus supervisor lock is already held." >&2
+    exit 3
+fi
+printf '%s\n' "$$" >"$runner_pid_file"
+cleanup_runner_pid() {
+    [[ -f "$runner_pid_file" ]] || return 0
+    if [[ $(<"$runner_pid_file") == "$$" ]]; then
+        rm -f "$runner_pid_file"
+    fi
+}
+trap cleanup_runner_pid EXIT
+
+overall=0
+for circuit in "${circuits[@]}"; do
+    circuit_dir="$output_root/$circuit"
+    if [[ -f "$state_dir/$circuit.labels_done" ]] && \
+       [[ -f "$circuit_dir/selected_manifest.json" ]] && \
+       python3 - "$circuit_dir" <<'PY'
+import glob
+import json
+import os
+import sys
+root = sys.argv[1]
+manifest = json.load(open(
+    os.path.join(root, 'selected_manifest.json'), encoding='utf-8'))
+raise SystemExit(
+    0 if manifest.get('status') == 'sealed'
+    and manifest.get('selection_sealed') is True
+    and manifest.get('selected_count') == 500
+    and len(manifest.get('samples', [])) == 500
+    and len(glob.glob(os.path.join(root, 'cfg_*_final.def'))) == 500
+    and len(glob.glob(os.path.join(root, 'grt_jsons',
+                                   'cfg_*_final_grt.json'))) == 500
+    else 1)
+PY
+    then
+        echo "=== DREAMPlace corpus circuit: $circuit (500 pairs sealed; skip) ==="
+        continue
+    fi
+    if [[ -f "$state_dir/$circuit.done" ]] && \
+       [[ -f "$circuit_dir/diversity_report.json" ]] && \
+       python3 - "$circuit_dir/diversity_report.json" "$circuit_dir" <<'PY'
+import glob
+import json
+import os
+import sys
+report = json.load(open(sys.argv[1], encoding='utf-8'))
+archive_path = os.path.join(sys.argv[2], 'candidate_archive_manifest.json')
+expected = {f'cfg_{index:03d}' for index in range(1000)}
+raw = {
+    os.path.basename(path)[:-len('_final.def')]
+    for path in glob.glob(os.path.join(
+        sys.argv[2], 'cfg_*_final.def'))
+}
+archived = {
+    os.path.basename(path)[:-len('_final.def.zst')]
+    for path in glob.glob(os.path.join(
+        sys.argv[2], 'cfg_*_final.def.zst'))
+}
+candidate_coverage_ok = (
+    raw.isdisjoint(archived)
+    and raw | archived == expected
+)
+archive_ok = True
+if os.path.isfile(archive_path):
+    archive = json.load(open(archive_path, encoding='utf-8'))
+    archive_ok = (
+        archive.get('passed') is True
+        and archive.get('archive_count') == 1000)
+raise SystemExit(
+    0 if report.get('checked_files') == 1000
+    and report.get('passed') is True
+    and report.get('fixed_coordinate_macro_count') == 0
+    and all(report.get('content_integrity_checks', {}).values())
+    and report.get('content_integrity_checks', {}).get(
+        'all_individual_macros_move_across_corpus') is True
+    and all(
+        isinstance(row.get('macro_positions_xy'), dict)
+        and len(row['macro_positions_xy']) == row.get('macro_count')
+        for row in report.get('samples', []))
+    and candidate_coverage_ok
+    and archive_ok else 1)
+PY
+    then
+        echo "=== DREAMPlace corpus circuit: $circuit (verified; skip) ==="
+        continue
+    fi
+    rm -f "$state_dir/$circuit.failed"
+    echo "=== DREAMPlace corpus circuit: $circuit ==="
+    effective_jobs=$requested_jobs
+    case "$circuit" in
+        isa_npu)
+            effective_jobs=$((requested_jobs < 1 ? requested_jobs : 1)) ;;
+        bp_multi|swerv_wrapper43|vga_lcd|mor1kx)
+            effective_jobs=$((requested_jobs < 2 ? requested_jobs : 2)) ;;
+    esac
+    echo "DREAMPlace concurrency: requested=$requested_jobs effective=$effective_jobs circuit=$circuit"
+
+    # A supervisor upgrade can leave its already-started generator running.
+    # Wait for that process rather than writing the same per-config paths from
+    # two generate_data.py instances.
+    generator_pattern="generate_data.py .*--circuit $circuit .*--output_dir $circuit_dir"
+    while pgrep -f "$generator_pattern" >/dev/null; do
+        echo "Waiting for existing DREAMPlace generator: $circuit"
+        sleep "$poll_seconds" 9>&-
+    done
+
+    generation_succeeded=0
+    for ((attempt = 1; attempt <= generation_attempts; attempt++)); do
+        echo "DREAMPlace generation attempt: circuit=$circuit attempt=$attempt/$generation_attempts"
+        if "$HOME/bin/ppaplace-generate" \
+            --circuit "$circuit" \
+            --output_dir "$circuit_dir" \
+            --n_configs 1000 --n_target 0 --master_seed 42 \
+            --timeout 1800 --jobs "$effective_jobs" --skip_existing 9>&- &&
+           python3 - "$circuit_dir" <<'PY'
+import glob
+import json
+import os
+import sys
+
+root = sys.argv[1]
+expected = {f'cfg_{index:03d}' for index in range(1000)}
+with open(os.path.join(root, 'configs.json'), encoding='utf-8') as stream:
+    configs = json.load(stream)
+with open(os.path.join(root, 'generation_status.json'),
+          encoding='utf-8') as stream:
+    status = json.load(stream)
+raw = {
+    os.path.basename(path)[:-len('_final.def')]
+    for path in glob.glob(os.path.join(root, 'cfg_*_final.def'))
+}
+archived = {
+    os.path.basename(path)[:-len('_final.def.zst')]
+    for path in glob.glob(os.path.join(root, 'cfg_*_final.def.zst'))
+}
+config_ids = [row.get('config_id') for row in configs]
+raise SystemExit(
+    0 if len(configs) == 1000
+    and set(config_ids) == expected
+    and len(config_ids) == len(set(config_ids))
+    and raw.isdisjoint(archived)
+    and raw | archived == expected
+    and set(status) >= expected
+    and all(status[config_id].get('status') == 'success'
+            for config_id in expected)
+    else 1)
+PY
+        then
+            generation_succeeded=1
+            break
+        fi
+        if (( attempt < generation_attempts )); then
+            echo "DREAMPlace corpus incomplete for $circuit; retrying failed or missing configurations after ${generation_retry_delay}s." >&2
+            sleep "$generation_retry_delay" 9>&-
+        fi
+    done
+
+    if (( generation_succeeded == 1 )); then
+        if "${CONDA_EXE:-$HOME/miniconda3/bin/conda}" run --no-capture-output -n "${DREAMPLACE_CONDA_ENV:-dreamplace}" \
+            python "$repo/scripts/verify_placement_diversity.py" \
+            --circuit_dir "$circuit_dir" \
+            --benchmark_dir "${CHIPBENCH_DATASET_ROOT:-$HOME/opt/ChiPBench/dataset/data}/$circuit" \
+            --max_files 0 --parse_jobs "$diversity_jobs" 9>&-; then
+            if [[ "$archive_candidates" == 1 ]]; then
+                nice -n 10 ionice -c2 -n7 \
+                    "${CONDA_EXE:-$HOME/miniconda3/bin/conda}" run --no-capture-output \
+                    -n dreamplace python \
+                    "$repo/scripts/archive_training_defs.py" \
+                    --circuit_dir "$circuit_dir" --jobs "$archive_jobs" 9>&-
+            fi
+            cp "$circuit_dir/generation_complete.json" "$state_dir/$circuit.done"
+        else
+            overall=1
+            date -u +%FT%TZ >"$state_dir/$circuit.failed"
+            echo "Diversity verification failed for $circuit." >&2
+        fi
+    else
+        overall=1
+        date -u +%FT%TZ >"$state_dir/$circuit.failed"
+        echo "Generation failed to reach exactly 1,000 successful configurations for $circuit after $generation_attempts attempts; rerun is resumable." >&2
+    fi
+done
+exit "$overall"

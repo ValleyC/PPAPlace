@@ -1,0 +1,1190 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=${PPAPLACE_ROOT:-$HOME/Code/PPAPlace}
+root=${1:-$HOME/experiments/ppaplace/reproduction}
+poll_seconds=${WATCHDOG_POLL_SECONDS:-300}
+audit_python=${AUDIT_PYTHON:-$HOME/miniconda3/envs/dreamplace/bin/python}
+content_audit_min_available_kb=${CONTENT_AUDIT_MIN_AVAILABLE_KB:-12582912}
+tensor_audit_min_available_kb=${TENSOR_AUDIT_MIN_AVAILABLE_KB:-20971520}
+fidelity_audit_min_available_kb=${FIDELITY_AUDIT_MIN_AVAILABLE_KB:-20971520}
+training="$root/training_data"
+fidelity="$root/label_fidelity/raw"
+state_dir="$root/.state"
+training_pause_file="$state_dir/training_labels.pause"
+training_label_lanes=(
+    bp_fe bp_be12 or1200 ethernet dft68 mor1kx
+    swerv_wrapper43 vga_lcd large bp_multi
+)
+mkdir -p "$state_dir"
+
+if ! [[ "$content_audit_min_available_kb" =~ ^[0-9]+$ ]]; then
+    echo "CONTENT_AUDIT_MIN_AVAILABLE_KB must be a nonnegative integer." >&2
+    exit 2
+fi
+if ! [[ "$tensor_audit_min_available_kb" =~ ^[0-9]+$ ]]; then
+    echo "TENSOR_AUDIT_MIN_AVAILABLE_KB must be a nonnegative integer." >&2
+    exit 2
+fi
+if ! [[ "$fidelity_audit_min_available_kb" =~ ^[0-9]+$ ]]; then
+    echo "FIDELITY_AUDIT_MIN_AVAILABLE_KB must be a nonnegative integer." >&2
+    exit 2
+fi
+
+pid_file="$state_dir/reproduction_watchdog.pid"
+lock_file="$state_dir/reproduction_watchdog.lock"
+done_file="$state_dir/reproduction_watchdog.done"
+if [[ -s "$pid_file" ]]; then
+    old_pid=$(<"$pid_file")
+    if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null &&
+       tr '\0' ' ' <"/proc/$old_pid/cmdline" |
+           grep -q 'run-reproduction-watchdog'; then
+        echo "Reproduction watchdog is already running: PID $old_pid" >&2
+        exit 3
+    fi
+fi
+exec 9>"$lock_file"
+if ! flock -n 9; then
+    echo "Reproduction watchdog lock is already held." >&2
+    exit 3
+fi
+printf '%s\n' "$$" >"$pid_file"
+cleanup_pid() {
+    local rc=$?
+    if [[ -f "$pid_file" ]] && [[ $(<"$pid_file") == "$$" ]]; then
+        rm -f "$pid_file"
+    fi
+    return "$rc"
+}
+trap cleanup_pid EXIT
+
+log_event() {
+    printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"
+}
+
+process_running() {
+    pgrep -f "$1" >/dev/null
+}
+
+start_training_label_lanes() {
+    local lane unit failed=0
+    for lane in "${training_label_lanes[@]}"; do
+        unit="ppaplace-training-label-lane@${lane}.service"
+        if systemctl --user --quiet is-active "$unit"; then
+            continue
+        fi
+        if systemctl --user start "$unit"; then
+            log_event "started memory-gated training-label lane=$lane"
+        else
+            log_event "failed to start memory-gated training-label lane=$lane"
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
+generation_complete() {
+    python3 - "$training" <<'PY' >/dev/null 2>&1
+import glob
+import json
+import os
+import sys
+circuits = [
+    'bp_fe', 'bp_be12', 'isa_npu', 'bp_multi', 'or1200',
+    'swerv_wrapper43', 'vga_lcd', 'ethernet', 'dft68', 'mor1kx',
+]
+root = sys.argv[1]
+state = os.path.join(root, '.state')
+for circuit in circuits:
+    directory = os.path.join(root, circuit)
+    labels_done = os.path.join(state, circuit + '.labels_done')
+    if os.path.isfile(labels_done):
+        try:
+            selected = json.load(open(os.path.join(
+                directory, 'selected_manifest.json'), encoding='utf-8'))
+        except (OSError, ValueError):
+            raise SystemExit(1)
+        if (
+            selected.get('status') == 'sealed'
+            and selected.get('selection_sealed') is True
+            and selected.get('selected_count') == 500
+            and len(selected.get('samples', [])) == 500
+            and len(glob.glob(os.path.join(
+                directory, 'cfg_*_final.def'))) == 500
+            and len(glob.glob(os.path.join(
+                directory, 'grt_jsons', 'cfg_*_final_grt.json'))) == 500
+        ):
+            continue
+    if not os.path.isfile(os.path.join(state, circuit + '.done')):
+        raise SystemExit(1)
+    try:
+        diversity = json.load(open(os.path.join(
+            directory, 'diversity_report.json'), encoding='utf-8'))
+    except (OSError, ValueError):
+        raise SystemExit(1)
+    if (
+        diversity.get('checked_files') != 1000
+        or diversity.get('passed') is not True
+    ):
+        raise SystemExit(1)
+    archive_path = os.path.join(directory, 'candidate_archive_manifest.json')
+    expected = {f'cfg_{index:03d}' for index in range(1000)}
+    raw = {
+        os.path.basename(path)[:-len('_final.def')]
+        for path in glob.glob(os.path.join(
+            directory, 'cfg_*_final.def'))
+    }
+    archived = {
+        os.path.basename(path)[:-len('_final.def.zst')]
+        for path in glob.glob(os.path.join(
+            directory, 'cfg_*_final.def.zst'))
+    }
+    if (
+        not raw.isdisjoint(archived)
+        or raw | archived != expected
+    ):
+        raise SystemExit(1)
+    if os.path.isfile(archive_path):
+        try:
+            archive = json.load(open(archive_path, encoding='utf-8'))
+        except (OSError, ValueError):
+            raise SystemExit(1)
+        if (
+            archive.get('passed') is not True
+            or archive.get('archive_count') != 1000
+        ):
+            raise SystemExit(1)
+PY
+}
+
+training_labels_complete() {
+    python3 - "$training" <<'PY' >/dev/null 2>&1
+import glob
+import json
+import os
+import sys
+circuits = [
+    'bp_fe', 'bp_be12', 'isa_npu', 'bp_multi', 'or1200',
+    'swerv_wrapper43', 'vga_lcd', 'ethernet', 'dft68', 'mor1kx',
+]
+root = sys.argv[1]
+state = os.path.join(root, '.state')
+for circuit in circuits:
+    directory = os.path.join(root, circuit)
+    if not os.path.isfile(os.path.join(state, circuit + '.labels_done')):
+        raise SystemExit(1)
+    try:
+        selected = json.load(open(os.path.join(
+            directory, 'selected_manifest.json'), encoding='utf-8'))
+    except (OSError, ValueError):
+        raise SystemExit(1)
+    if (
+        selected.get('status') != 'sealed'
+        or selected.get('selection_sealed') is not True
+        or selected.get('selected_count') != 500
+        or len(selected.get('samples', [])) != 500
+        or len(glob.glob(os.path.join(
+            directory, 'cfg_*_final.def'))) != 500
+        or len(glob.glob(os.path.join(
+            directory, 'grt_jsons', 'cfg_*_final_grt.json'))) != 500
+    ):
+        raise SystemExit(1)
+PY
+}
+
+training_has_failure() {
+    find "$training/.state" -maxdepth 1 -type f \
+        \( -name '*.failed' -o -name '*.diversity_failed' \) \
+        -print -quit 2>/dev/null | grep -q .
+}
+
+fidelity_complete() {
+    python3 - "$fidelity" "$repo" <<'PY' >/dev/null 2>&1
+import json
+import os
+import runpy
+import sys
+root, repo = sys.argv[1:]
+audit = runpy.run_path(os.path.join(
+    repo, 'scripts', 'audit_reproduction.py'))
+for circuit in audit['FIDELITY_CIRCUITS']:
+    for config in audit['FIDELITY_CONFIGS']:
+        try:
+            manifest = json.load(open(os.path.join(
+                root, circuit, config, 'manifest.json'), encoding='utf-8'))
+        except (OSError, ValueError):
+            raise SystemExit(1)
+        if manifest.get('status') != 'success':
+            raise SystemExit(1)
+PY
+}
+
+fidelity_has_failure() {
+    find "$(dirname "$fidelity")/.state" -maxdepth 1 -type f \
+        -name '*.preflight_failed' -print -quit 2>/dev/null | grep -q . ||
+        find "$fidelity" -mindepth 3 -maxdepth 3 -type f \
+            -name manifest.json -exec grep -l '"status": "failed"' {} + \
+            2>/dev/null | grep -q .
+}
+
+finalizer_complete() {
+    [[ -f "$state_dir/reproduction_finalizer.done" ]] || return 1
+    python3 - "$root/completion_audit.json" <<'PY' >/dev/null 2>&1
+import json
+import sys
+try:
+    report = json.load(open(sys.argv[1], encoding='utf-8'))
+except (OSError, ValueError):
+    raise SystemExit(1)
+raise SystemExit(0 if report.get('passed') is True else 1)
+PY
+}
+
+cleanup_orphaned_training_flows() {
+    python3 - "$training" <<'PY'
+import datetime
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import sys
+import time
+
+training = os.path.realpath(sys.argv[1])
+flow = os.path.realpath(os.path.expanduser(
+    '~/opt/ChiPBench/flow'))
+
+
+def process(pid):
+    try:
+        with open(f'/proc/{pid}/status', encoding='utf-8') as stream:
+            ppid = next(
+                int(line.split()[1])
+                for line in stream if line.startswith('PPid:'))
+        return {
+            'pid': pid,
+            'ppid': ppid,
+            'comm': open(
+                f'/proc/{pid}/comm', encoding='utf-8').read().strip(),
+            'cmd': open(f'/proc/{pid}/cmdline', 'rb').read().replace(
+                b'\0', b' ').decode(errors='replace'),
+        }
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        return None
+
+
+processes = {}
+for proc_path in glob.glob('/proc/[0-9]*'):
+    item = process(int(os.path.basename(proc_path)))
+    if item is not None:
+        processes[item['pid']] = item
+children = {}
+for pid, item in processes.items():
+    children.setdefault(item['ppid'], []).append(pid)
+
+
+def descendants(root):
+    result = []
+    pending = list(children.get(root, []))
+    while pending:
+        pid = pending.pop()
+        result.append(pid)
+        pending.extend(children.get(pid, []))
+    return result
+
+
+def design_nickname_for_circuit(circuit):
+    design_key = {
+        'bp_fe': 'bp_fe_top',
+        'bp_be': 'bp_be_top',
+        'bp_multi': 'bp_multi_top',
+    }.get(circuit, circuit)
+    config = os.path.join(
+        flow, 'designs', 'nangate45', design_key, 'config.mk')
+    try:
+        with open(config, encoding='utf-8') as stream:
+            for line in stream:
+                match = re.match(
+                    r'^export\s+DESIGN_NICKNAME\s*=\s*(\S+)', line)
+                if match is not None:
+                    return match.group(1)
+    except OSError:
+        return None
+    return design_key
+
+
+candidates = []
+for root_pid, root_item in processes.items():
+    if root_item['ppid'] != 1:
+        continue
+    match = re.search(r'eval_cfg_(\d+)_final', root_item['cmd'])
+    if match is None:
+        continue
+    config_index = match.group(1)
+    variant = f'eval_cfg_{config_index}_final'
+    members = [root_pid] + descendants(root_pid)
+    if not any(
+            processes[pid]['comm'] == 'openroad'
+            for pid in members if pid in processes):
+        continue
+    combined = ' '.join(
+        processes[pid]['cmd'] for pid in members if pid in processes)
+    variants = set(re.findall(r'eval_cfg_(\d+)_final', combined))
+    if variants != {config_index}:
+        continue
+    designs = set(re.findall(
+        rf'/logs/nangate45/([^/]+)/{re.escape(variant)}(?:/|\s)',
+        combined))
+    if len(designs) != 1:
+        continue
+    design_nickname = designs.pop()
+    queues = glob.glob(os.path.join(
+        training, '*', 'label_queue',
+        f'cfg_{config_index}_final.def'))
+    queues = [
+        queue for queue in queues
+        if design_nickname_for_circuit(
+            os.path.basename(os.path.dirname(os.path.dirname(queue))))
+        == design_nickname
+    ]
+    if len(queues) != 1:
+        continue
+    circuit_dir = os.path.realpath(os.path.dirname(os.path.dirname(
+        queues[0])))
+    if not circuit_dir.startswith(training + os.sep):
+        continue
+    output = os.path.join(
+        circuit_dir, 'grt_jsons', f'cfg_{config_index}_final_grt.json')
+    if os.path.exists(output):
+        continue
+    candidates.append({
+        'root_pid': root_pid,
+        'members': members,
+        'fingerprints': {
+            pid: processes[pid]['cmd']
+            for pid in members if pid in processes
+        },
+        'config_index': config_index,
+        'variant': variant,
+        'circuit_dir': circuit_dir,
+        'design_nickname': design_nickname,
+    })
+
+for candidate in candidates:
+    # Revalidate every PID immediately before signaling so PID reuse cannot
+    # expand the cleanup target.
+    valid_members = []
+    for pid, expected_command in candidate['fingerprints'].items():
+        current = process(pid)
+        if current is not None and current['cmd'] == expected_command:
+            valid_members.append(pid)
+    if candidate['root_pid'] not in valid_members:
+        continue
+
+    for pid in sorted(
+            valid_members,
+            key=lambda item: len(descendants(item))):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    time.sleep(5)
+    survivors = [pid for pid in valid_members if process(pid) is not None]
+    for pid in survivors:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    time.sleep(1)
+    survivors = [pid for pid in valid_members if process(pid) is not None]
+    if survivors:
+        raise RuntimeError(
+            f'orphan flow PIDs survived cleanup: {survivors}')
+
+    config_name = f"cfg_{candidate['config_index']}_final.def"
+    log_path = os.path.join(
+        candidate['circuit_dir'], 'grt_jsons', 'logs',
+        f"cfg_{candidate['config_index']}_final.log")
+    stamp = datetime.datetime.now(
+        datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    diagnostic = os.path.join(
+        candidate['circuit_dir'], 'watchdog_orphaned_attempts',
+        f"{stamp}_{candidate['variant']}")
+    os.makedirs(diagnostic, exist_ok=False)
+    saved_log = None
+    if os.path.isfile(log_path):
+        saved_log = os.path.join(diagnostic, 'grt_eval.log')
+        shutil.copy2(log_path, saved_log)
+
+    ledger = os.path.join(
+        candidate['circuit_dir'], 'label_attempted.txt')
+    removed_from_ledger = False
+    if os.path.isfile(ledger):
+        with open(ledger, encoding='utf-8') as stream:
+            lines = [line.rstrip('\n') for line in stream]
+        retained = [line for line in lines if line != config_name]
+        removed_from_ledger = len(retained) != len(lines)
+        if removed_from_ledger:
+            temporary = ledger + '.watchdog.tmp'
+            with open(temporary, 'w', encoding='utf-8',
+                      newline='\n') as stream:
+                for line in retained:
+                    stream.write(line + '\n')
+            os.replace(temporary, ledger)
+
+    removed_paths = []
+    for category in ('results', 'logs', 'reports', 'objects'):
+        parent = os.path.realpath(os.path.join(
+            flow, category, 'nangate45',
+            candidate['design_nickname']))
+        target = os.path.realpath(os.path.join(
+            parent, candidate['variant']))
+        if (
+            not target.startswith(parent + os.sep)
+            or os.path.basename(target) != candidate['variant']
+        ):
+            raise RuntimeError(f'unsafe scratch path: {target}')
+        if os.path.lexists(target):
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target)
+            else:
+                os.unlink(target)
+            removed_paths.append(target)
+
+    manifest = {
+        'completed_at': datetime.datetime.now(
+            datetime.timezone.utc).isoformat(),
+        'status': 'orphan_terminated_for_clean_retry',
+        'config_id': f"cfg_{candidate['config_index']}",
+        'variant': candidate['variant'],
+        'validated_root_pid': candidate['root_pid'],
+        'validated_pid_count': len(valid_members),
+        'surviving_pid_count': 0,
+        'accepted_output_exists': False,
+        'removed_from_attempted_ledger': removed_from_ledger,
+        'removed_scratch_paths': removed_paths,
+        'saved_log': (
+            os.path.basename(saved_log) if saved_log is not None else None),
+        'saved_log_bytes': (
+            os.path.getsize(saved_log) if saved_log is not None else 0),
+        'saved_log_sha256': None,
+    }
+    if saved_log is not None:
+        digest = hashlib.sha256()
+        with open(saved_log, 'rb') as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(chunk)
+        manifest['saved_log_sha256'] = digest.hexdigest()
+    manifest_path = os.path.join(diagnostic, 'manifest.json')
+    with open(manifest_path + '.tmp', 'w', encoding='utf-8') as stream:
+        json.dump(manifest, stream, indent=2, sort_keys=True)
+    os.replace(manifest_path + '.tmp', manifest_path)
+    print(json.dumps(manifest, sort_keys=True))
+PY
+}
+
+content_audit_attempt_is_unstable() {
+    local report=$1 circuit_dir=$2 expected_count=$3 expected_signature=$4
+    python3 - "$report" "$circuit_dir" "$expected_count" \
+        "$expected_signature" <<'PY' >/dev/null 2>&1
+import json
+import os
+import sys
+
+path, circuit_dir, expected_count_text, expected_signature = sys.argv[1:]
+expected_count = int(expected_count_text)
+try:
+    with open(path, encoding='utf-8') as stream:
+        report = json.load(stream)
+except (OSError, ValueError):
+    raise SystemExit(1)
+
+checks = report.get('checks', {})
+start_snapshot = report.get('start_snapshot', {})
+end_snapshot = report.get('end_snapshot', {})
+required_data_checks = {
+    'at_least_two_valid_pairs',
+    'core_area_fixed',
+    'every_individual_macro_moves',
+    'every_individual_macro_moves_tolerance_aware',
+    'expected_count_matches_start',
+    'expected_signature_matches_start',
+    'individual_macro_diversity_thresholds',
+    'individual_macro_tolerant_diversity_thresholds',
+    'individual_ppa_fields_not_collapsed',
+    'no_invalid_pairs',
+    'no_tolerance_aware_near_duplicate_model_inputs',
+    'ppa_vectors_not_collapsed',
+    'unique_config_ids',
+    'unique_full_component_placements',
+    'unique_model_input_macro_positions',
+    'unique_oriented_macro_placements',
+}
+all_non_snapshot_checks_pass = (
+    required_data_checks.issubset(checks)
+    and all(checks.get(name) is True for name in required_data_checks)
+    and all(
+        value is True
+        for name, value in checks.items()
+        if name != 'snapshot_stable'
+    )
+)
+is_unstable = (
+    report.get('passed') is False
+    and report.get('circuit_dir') == os.path.abspath(circuit_dir)
+    and report.get('label_pair_count') == expected_count
+    and report.get('errors') == []
+    and all_non_snapshot_checks_pass
+    and checks.get('snapshot_stable') is False
+    and start_snapshot == {
+        'count': expected_count,
+        'filename_sha256': expected_signature,
+    }
+    and set(end_snapshot) == {'count', 'filename_sha256'}
+    and isinstance(end_snapshot.get('count'), int)
+    and isinstance(end_snapshot.get('filename_sha256'), str)
+    and len(end_snapshot['filename_sha256']) == 64
+    and (
+        end_snapshot.get('count') != expected_count
+        or end_snapshot.get('filename_sha256') != expected_signature
+    )
+)
+raise SystemExit(0 if is_unstable else 1)
+PY
+}
+
+audit_live_training_content() {
+    local after_count after_signature audit_output available_kb
+    local canonical_output circuit circuit_dir count failed_report marker
+    local previous previous_signature signature signature_marker
+    local signature_temporary temporary unstable_output
+    local circuits=(
+        bp_fe bp_be12 isa_npu bp_multi or1200
+        swerv_wrapper43 vga_lcd ethernet mor1kx dft68
+    )
+    [[ -x "$audit_python" ]] || {
+        log_event "live training audit Python is unavailable: $audit_python"
+        return 1
+    }
+    for circuit in "${circuits[@]}"; do
+        circuit_dir="$training/$circuit"
+        [[ -d "$circuit_dir/grt_jsons" ]] || continue
+        count=$(find "$circuit_dir/grt_jsons" -maxdepth 1 -type f \
+            -name 'cfg_*_final_grt.json' | wc -l)
+        (( count >= 2 )) || continue
+        signature=$(find "$circuit_dir/grt_jsons" -maxdepth 1 -type f \
+            -name 'cfg_*_final_grt.json' -printf '%f\n' |
+            sort | sha256sum | awk '{print $1}')
+        marker="$state_dir/live_training_audit.$circuit.count"
+        signature_marker="$state_dir/live_training_audit.$circuit.signature"
+        previous=-1
+        previous_signature=
+        [[ -s "$marker" ]] && previous=$(<"$marker")
+        [[ -s "$signature_marker" ]] && \
+            previous_signature=$(<"$signature_marker")
+        if [[ "$previous" == "$count" ]] && \
+           [[ "$previous_signature" == "$signature" ]]; then
+            continue
+        fi
+        available_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+        if ! [[ "$available_kb" =~ ^[0-9]+$ ]] ||
+           (( available_kb < content_audit_min_available_kb )); then
+            log_event "live training content audit deferred: circuit=$circuit pairs=$count available_kb=${available_kb:-unknown} required_kb=$content_audit_min_available_kb"
+            return 0
+        fi
+        canonical_output="$circuit_dir/live_audit.current.json"
+        audit_output="$canonical_output.candidate"
+        failed_report="$audit_output.last_failed.json"
+        unstable_output="$canonical_output.last_unstable.json"
+        rm -f "$audit_output" "$failed_report"
+        if nice -n 15 ionice -c3 "$audit_python" \
+            "$repo/scripts/audit_live_training_labels.py" \
+            --circuit_dir "$circuit_dir" \
+            --benchmark_dir \
+            "${CHIPBENCH_DATASET_ROOT:-$HOME/opt/ChiPBench/dataset/data}/$circuit" \
+            --expected_count "$count" \
+            --expected_signature "$signature" \
+            --output "$audit_output" \
+            >/dev/null 9>&-; then
+            [[ -s "$audit_output" ]] || {
+                log_event "live training content audit produced no report circuit=$circuit pairs=$count"
+                continue
+            }
+            after_count=$(find "$circuit_dir/grt_jsons" -maxdepth 1 \
+                -type f -name 'cfg_*_final_grt.json' | wc -l)
+            after_signature=$(find "$circuit_dir/grt_jsons" -maxdepth 1 \
+                -type f -name 'cfg_*_final_grt.json' -printf '%f\n' |
+                sort | sha256sum | awk '{print $1}')
+            # The report validates the exact filename/content inventory
+            # captured at audit start. Atomically published labels may append
+            # while it runs; they belong to the next snapshot and must not
+            # invalidate this already-immutable audited subset.
+            mv -f "$audit_output" "$canonical_output"
+            temporary="$marker.tmp.$$"
+            signature_temporary="$signature_marker.tmp.$$"
+            printf '%s\n' "$count" >"$temporary"
+            printf '%s\n' "$signature" >"$signature_temporary"
+            mv "$temporary" "$marker"
+            mv "$signature_temporary" "$signature_marker"
+            log_event "live training content audit passed circuit=$circuit pairs=$count live_after=$after_count live_signature=$after_signature"
+        else
+            after_count=$(find "$circuit_dir/grt_jsons" -maxdepth 1 \
+                -type f -name 'cfg_*_final_grt.json' | wc -l)
+            if content_audit_attempt_is_unstable "$failed_report" \
+                    "$circuit_dir" "$count" "$signature"; then
+                mv -f "$failed_report" "$unstable_output"
+                log_event "live training content audit unstable circuit=$circuit before=$count after=$after_count"
+            else
+                if [[ -s "$failed_report" ]]; then
+                    mv -f "$failed_report" \
+                        "$canonical_output.last_failed.json"
+                fi
+                log_event "live training content audit failed circuit=$circuit pairs=$count"
+            fi
+        fi
+    done
+}
+
+tensor_audit_attempt_is_unstable() {
+    local report=$1 circuit=$2 expected_count=$3 expected_signature=$4
+    python3 - "$report" "$circuit" "$expected_count" \
+        "$expected_signature" <<'PY' >/dev/null 2>&1
+import json
+import sys
+
+path, circuit, expected_count_text, expected_signature = sys.argv[1:]
+expected_count = int(expected_count_text)
+try:
+    with open(path, encoding='utf-8') as stream:
+        report = json.load(stream)
+except (OSError, ValueError):
+    raise SystemExit(1)
+
+checks = report.get('checks', {})
+circuits = report.get('circuits', {})
+started_counts = report.get('started_counts', {})
+ended_counts = report.get('ended_counts', {})
+started_signatures = report.get('started_signatures', {})
+expected_counts = {circuit: expected_count}
+expected_signatures = {circuit: expected_signature}
+snapshot_stable = report.get('snapshot_stable')
+expected_check_names = {
+    'all_circuits_pass',
+    'expected_counts_match_start',
+    'expected_signatures_match_start',
+    'snapshot_stable',
+}
+start_matches_expected = (
+    started_counts == expected_counts
+    and started_signatures == expected_signatures
+)
+stale_before_start = (
+    started_counts != expected_counts
+    or started_signatures != expected_signatures
+)
+moved_during_audit = (
+    start_matches_expected
+    and snapshot_stable is False
+)
+circuit_report = circuits.get(circuit, {})
+completed_circuit_audit = (
+    checks.get('all_circuits_pass') is True
+    and circuit_report.get('passed') is True
+    and circuit_report.get('errors') == []
+)
+early_snapshot_change = (
+    moved_during_audit
+    and checks.get('all_circuits_pass') is False
+    and circuit_report.get('passed') is False
+    and circuit_report.get('snapshot_change_detected_early') is True
+    and circuit_report.get('errors') == [{
+        'config_id': None,
+        'error': 'snapshot filename set changed during tensor audit',
+    }]
+)
+is_snapshot_race = (
+    report.get('passed') is False
+    and set(checks) == expected_check_names
+    and checks.get('expected_counts_match_start')
+        is (started_counts == expected_counts)
+    and checks.get('expected_signatures_match_start')
+        is (started_signatures == expected_signatures)
+    and checks.get('snapshot_stable') is snapshot_stable
+    and report.get('expected_counts') == expected_counts
+    and report.get('expected_signatures') == expected_signatures
+    and set(started_counts) == {circuit}
+    and isinstance(started_counts[circuit], int)
+    and set(started_signatures) == {circuit}
+    and isinstance(started_signatures[circuit], str)
+    and len(started_signatures[circuit]) == 64
+    and set(ended_counts) == {circuit}
+    and isinstance(ended_counts[circuit], int)
+    and set(circuits) == {circuit}
+    and (
+        (completed_circuit_audit
+         and (stale_before_start or moved_during_audit))
+        or early_snapshot_change
+    )
+)
+raise SystemExit(0 if is_snapshot_race else 1)
+PY
+}
+
+publish_common_training_audit_pair() {
+    local circuit=$1 count=$2 signature=$3
+    local common_dir common_parent content_source temporary tensor_source
+    common_parent="$training/$circuit/common_audits"
+    common_dir="$common_parent/exact${count}_${signature}"
+    content_source="$training/$circuit/live_audit.current.json"
+    tensor_source="$training/$circuit/live_tensor_audit.current.json"
+    [[ -s "$content_source" && -s "$tensor_source" ]] || return 1
+    mkdir -p "$common_parent"
+    if [[ -d "$common_dir" ]]; then
+        # A retry of the same exact filename set has different report
+        # timestamps, so byte equality with the new reports is neither
+        # required nor expected.  The existing versioned pair was already
+        # published only after this exact tensor audit contract passed.
+        [[ -f "$common_dir/content_audit.json" &&
+           ! -L "$common_dir/content_audit.json" &&
+           -s "$common_dir/content_audit.json" &&
+           -f "$common_dir/tensor_audit.json" &&
+           ! -L "$common_dir/tensor_audit.json" &&
+           -s "$common_dir/tensor_audit.json" ]]
+        return
+    fi
+    temporary="$common_parent/.exact${count}_${signature}.inprogress-$$"
+    rm -rf -- "$temporary"
+    mkdir "$temporary"
+    if ! cp -- "$content_source" "$temporary/content_audit.json" ||
+       ! cp -- "$tensor_source" "$temporary/tensor_audit.json" ||
+       ! cmp -s "$content_source" "$temporary/content_audit.json" ||
+       ! cmp -s "$tensor_source" "$temporary/tensor_audit.json"; then
+        rm -rf -- "$temporary"
+        return 1
+    fi
+    chmod 0444 "$temporary/content_audit.json" \
+        "$temporary/tensor_audit.json"
+    chmod 0555 "$temporary"
+    if ! mv -- "$temporary" "$common_dir"; then
+        chmod 0755 "$temporary" 2>/dev/null || true
+        rm -rf -- "$temporary"
+        return 1
+    fi
+}
+
+audit_live_training_tensors_per_circuit() {
+    local after_count after_signature audit_output available_kb
+    local canonical_output circuit circuit_count
+    local content_count content_marker content_signature
+    local content_signature_marker failed_report marker previous
+    local previous_signature
+    local signature signature_marker signature_temporary temporary
+    local unstable_output
+    local circuits=(
+        bp_fe bp_be12 isa_npu bp_multi or1200
+        swerv_wrapper43 vga_lcd ethernet mor1kx dft68
+    )
+    [[ -x "$audit_python" ]] || {
+        log_event "live tensor audit Python is unavailable: $audit_python"
+        return 1
+    }
+    for circuit in "${circuits[@]}"; do
+        [[ -d "$training/$circuit/grt_jsons" ]] || continue
+        circuit_count=$(find "$training/$circuit/grt_jsons" \
+            -maxdepth 1 -type f -name 'cfg_*_final_grt.json' | wc -l)
+        (( circuit_count >= 2 )) || continue
+        signature=$(find "$training/$circuit/grt_jsons" \
+            -maxdepth 1 -type f -name 'cfg_*_final_grt.json' \
+            -printf '%f\n' | sort | sha256sum | awk '{print $1}')
+
+        # Only replay tensors for an exact filename set that has already
+        # passed the cheaper raw-content audit.
+        content_marker="$state_dir/live_training_audit.$circuit.count"
+        content_signature_marker="$state_dir/live_training_audit.$circuit.signature"
+        [[ -s "$content_marker" && -s "$content_signature_marker" ]] ||
+            continue
+        content_count=$(<"$content_marker")
+        content_signature=$(<"$content_signature_marker")
+        marker="$state_dir/live_training_tensor_audit.$circuit.count"
+        signature_marker="$state_dir/live_training_tensor_audit.$circuit.signature"
+        previous=-1
+        previous_signature=
+        [[ -s "$marker" ]] && previous=$(<"$marker")
+        [[ -s "$signature_marker" ]] &&
+            previous_signature=$(<"$signature_marker")
+        if [[ "$previous" == "$content_count" ]] &&
+           [[ "$previous_signature" == "$content_signature" ]]; then
+            continue
+        fi
+
+        available_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+        if ! [[ "$available_kb" =~ ^[0-9]+$ ]] ||
+           (( available_kb < tensor_audit_min_available_kb )); then
+            log_event "live per-circuit tensor audit deferred: circuit=$circuit available_kb=${available_kb:-unknown} required_kb=$tensor_audit_min_available_kb"
+            return 0
+        fi
+
+        canonical_output="$training/$circuit/live_tensor_audit.current.json"
+        audit_output="$canonical_output.candidate"
+        failed_report="$audit_output.last_failed.json"
+        unstable_output="$canonical_output.last_unstable.json"
+        rm -f "$audit_output" "$failed_report"
+        if nice -n 15 ionice -c3 "$audit_python" \
+            "$repo/scripts/audit_live_training_tensors.py" \
+            --root "$training" \
+            --benchmark_root \
+            "${CHIPBENCH_DATASET_ROOT:-$HOME/opt/ChiPBench/dataset/data}" \
+            --circuits "$circuit" \
+            --expected_count "$circuit=$content_count" \
+            --expected_signature "$circuit=$content_signature" \
+            --content_audit \
+            "$circuit=$training/$circuit/live_audit.current.json" \
+            --output "$audit_output" \
+            >/dev/null 9>&-; then
+            [[ -s "$audit_output" ]] || {
+                log_event "live per-circuit tensor audit produced no report circuit=$circuit pairs=$content_count"
+                continue
+            }
+            after_count=$(find "$training/$circuit/grt_jsons" \
+                -maxdepth 1 -type f -name 'cfg_*_final_grt.json' |
+                wc -l)
+            after_signature=$(find "$training/$circuit/grt_jsons" \
+                -maxdepth 1 -type f -name 'cfg_*_final_grt.json' \
+                -printf '%f\n' | sort | sha256sum | awk '{print $1}')
+            mv -f "$audit_output" "$canonical_output"
+            if ! publish_common_training_audit_pair \
+                    "$circuit" "$content_count" "$content_signature"; then
+                log_event "live common content/tensor report-pair publication failed circuit=$circuit pairs=$content_count"
+                continue
+            fi
+            temporary="$marker.tmp.$$"
+            signature_temporary="$signature_marker.tmp.$$"
+            printf '%s\n' "$content_count" >"$temporary"
+            printf '%s\n' "$content_signature" >"$signature_temporary"
+            mv "$temporary" "$marker"
+            # The signature is the commit marker for this exact circuit
+            # snapshot and is intentionally published last.
+            mv "$signature_temporary" "$signature_marker"
+            log_event "live per-circuit production-tensor audit passed circuit=$circuit pairs=$content_count live_after=$after_count live_signature=$after_signature"
+        else
+            after_count=$(find "$training/$circuit/grt_jsons" \
+                -maxdepth 1 -type f -name 'cfg_*_final_grt.json' |
+                wc -l)
+            if tensor_audit_attempt_is_unstable "$failed_report" \
+                    "$circuit" "$content_count" "$content_signature"; then
+                mv -f "$failed_report" "$unstable_output"
+                log_event "live per-circuit tensor audit stale/unstable circuit=$circuit before=$content_count after=$after_count"
+            else
+                if [[ -s "$failed_report" ]]; then
+                    mv -f "$failed_report" \
+                        "$canonical_output.last_failed.json"
+                fi
+                log_event "live per-circuit production-tensor audit failed circuit=$circuit pairs=$content_count"
+            fi
+        fi
+    done
+}
+
+audit_live_training_tensors() {
+    local circuit circuit_count count marker previous temporary
+    local content_count content_marker
+    local content_signature content_signature_marker
+    local signature signature_marker previous_signature signature_temporary
+    local -A label_counts=()
+    local -A label_signatures=()
+    local expected_count_args=()
+    local expected_signature_args=()
+    local circuits=(
+        bp_fe bp_be12 isa_npu bp_multi or1200
+        swerv_wrapper43 vga_lcd ethernet mor1kx dft68
+    )
+    # The aggregate tensor audit is intentionally expensive and can only
+    # publish a snapshot when every filename remains stable for its entire
+    # run.  While labels are still arriving, the per-circuit raw and tensor
+    # audits above provide the live gates; repeatedly scanning the moving
+    # aggregate merely fails its stability check and blocks watchdog recovery
+    # work for many minutes.  Run this whole-corpus gate once the exact
+    # 500-per-circuit corpus is sealed.
+    training_labels_complete || return 0
+    [[ -x "$audit_python" ]] || {
+        log_event "live tensor audit Python is unavailable: $audit_python"
+        return 1
+    }
+    count=0
+    signature=
+    for circuit in "${circuits[@]}"; do
+        if [[ -d "$training/$circuit/grt_jsons" ]]; then
+            circuit_count=$(find "$training/$circuit/grt_jsons" \
+                -maxdepth 1 -type f -name 'cfg_*_final_grt.json' |
+                wc -l)
+            content_signature=$(find "$training/$circuit/grt_jsons" \
+                -maxdepth 1 -type f -name 'cfg_*_final_grt.json' \
+                -printf '%f\n' | sort | sha256sum | awk '{print $1}')
+        else
+            circuit_count=0
+            content_signature=$(
+                printf '' | sha256sum | awk '{print $1}')
+        fi
+        circuit_count=$((circuit_count))
+        label_counts["$circuit"]=$circuit_count
+        label_signatures["$circuit"]=$content_signature
+        count=$((count + circuit_count))
+        signature+="$circuit=$circuit_count:$content_signature;"
+    done
+    (( count >= 2 )) || return 0
+    for circuit in "${circuits[@]}"; do
+        circuit_count=${label_counts["$circuit"]}
+        (( circuit_count > 0 )) || continue
+        content_marker="$state_dir/live_training_audit.$circuit.count"
+        content_signature_marker="$state_dir/live_training_audit.$circuit.signature"
+        if [[ ! -s "$content_marker" ]] || \
+           [[ ! -s "$content_signature_marker" ]]; then
+            log_event "live production-tensor audit deferred: circuit=$circuit pairs=$circuit_count has no complete passing content marker"
+            return 0
+        fi
+        content_count=$(<"$content_marker")
+        content_signature=$(<"$content_signature_marker")
+        if [[ "$content_count" != "$circuit_count" ]]; then
+            log_event "live production-tensor audit deferred: circuit=$circuit current=$circuit_count content_audited=$content_count"
+            return 0
+        fi
+        if [[ "$content_signature" != "${label_signatures[$circuit]}" ]]; then
+            log_event "live production-tensor audit deferred: circuit=$circuit filename set differs from content audit"
+            return 0
+        fi
+        expected_count_args+=(--expected_count "$circuit=$circuit_count")
+        expected_signature_args+=(
+            --expected_signature
+            "$circuit=${label_signatures[$circuit]}")
+    done
+    marker="$state_dir/live_training_tensor_audit.count"
+    signature_marker="$state_dir/live_training_tensor_audit.signature"
+    previous=-1
+    previous_signature=
+    [[ -s "$marker" ]] && previous=$(<"$marker")
+    [[ -s "$signature_marker" ]] && \
+        previous_signature=$(<"$signature_marker")
+    if [[ "$previous" == "$count" ]] && \
+       [[ "$previous_signature" == "$signature" ]]; then
+        return 0
+    fi
+    if nice -n 15 ionice -c3 "$audit_python" \
+        "$repo/scripts/audit_live_training_tensors.py" \
+        --root "$training" \
+        --benchmark_root \
+        "${CHIPBENCH_DATASET_ROOT:-$HOME/opt/ChiPBench/dataset/data}" \
+        "${expected_count_args[@]}" \
+        "${expected_signature_args[@]}" \
+        --output "$training/live_tensor_audit.current.json" \
+        >/dev/null 9>&-; then
+        temporary="$marker.tmp.$$"
+        signature_temporary="$signature_marker.tmp.$$"
+        printf '%s\n' "$count" >"$temporary"
+        printf '%s\n' "$signature" >"$signature_temporary"
+        mv "$temporary" "$marker"
+        # Publish the signature last. It is the commit marker for the exact
+        # per-circuit snapshot represented by the aggregate count.
+        mv "$signature_temporary" "$signature_marker"
+        log_event "live production-tensor audit passed pairs=$count"
+    else
+        log_event "live production-tensor audit failed pairs=$count"
+    fi
+}
+
+fidelity_audit_signature() {
+    {
+        find "$fidelity" -mindepth 3 -maxdepth 3 -type f \
+            -name manifest.json ! -path '*/_shared_synthesis/*'
+        find "$fidelity" -mindepth 3 -maxdepth 3 -type f \
+            \( -path '*/_shared_synthesis/manifest.json' -o \
+               -path '*/_shared_floorplan_base/base_manifest.json' \)
+        find "$root/label_fidelity/screens" -mindepth 2 -maxdepth 2 \
+            -type f -name screen_manifest.json \
+            -path '*_production20/*'
+        printf '%s\n' \
+            "$repo/scripts/audit_live_fidelity.py" \
+            "$repo/scripts/audit_reproduction.py" \
+            "$repo/scripts/analyze_label_fidelity.py" \
+            "$repo/ppaplace/data.py" \
+            "$repo/ppaplace/features.py"
+    } | sort | xargs -r sha256sum | sha256sum | awk '{print $1}'
+}
+
+audit_live_fidelity_content() {
+    local count marker previous temporary signature signature_marker
+    local previous_signature signature_temporary audit_status
+    local end_count end_signature audit_output unstable_output available_kb
+    [[ -x "$audit_python" ]] || {
+        log_event "live fidelity audit Python is unavailable: $audit_python"
+        return 1
+    }
+    count=$(find "$fidelity" -mindepth 3 -maxdepth 3 -type f \
+        -name manifest.json ! -path '*/_shared_synthesis/*' | wc -l)
+    (( count >= 2 )) || return 0
+    # A failed configuration can be atomically replaced by a success
+    # manifest without changing the manifest count. Key the checkpoint on
+    # manifest contents, shared synthesis/floorplan-base identities, completed
+    # production screens, and the auditor's code dependencies, not count alone.
+    # Failed snapshots are checkpointed too so an unchanged known failure does
+    # not re-hash every retained DEF/log every five minutes; any relevant
+    # workflow or artifact state change immediately invalidates the signature.
+    signature=$(fidelity_audit_signature)
+    marker="$state_dir/live_fidelity_audit.count"
+    signature_marker="$state_dir/live_fidelity_audit.signature"
+    previous=-1
+    previous_signature=
+    [[ -s "$marker" ]] && previous=$(<"$marker")
+    [[ -s "$signature_marker" ]] && \
+        previous_signature=$(<"$signature_marker")
+    if [[ "$previous" == "$count" ]] && \
+       [[ "$previous_signature" == "$signature" ]]; then
+        return 0
+    fi
+    available_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    if ! [[ "$available_kb" =~ ^[0-9]+$ ]] ||
+       (( available_kb < fidelity_audit_min_available_kb )); then
+        log_event "live fidelity content audit deferred: flows=$count available_kb=$available_kb required_kb=$fidelity_audit_min_available_kb"
+        return 0
+    fi
+    audit_status=failed
+    audit_output="$root/label_fidelity/live_audit.current.json.tmp.$$"
+    unstable_output="$root/label_fidelity/live_audit.current.json.last_unstable.json"
+    rm -f "$audit_output"
+    if nice -n 15 ionice -c3 "$audit_python" \
+        "$repo/scripts/audit_live_fidelity.py" \
+        --root "$root" \
+        --output "$audit_output" \
+        >/dev/null 9>&-; then
+        audit_status=passed
+    fi
+    [[ -s "$audit_output" ]] || {
+        log_event "live fidelity content audit produced no report flows=$count"
+        return 1
+    }
+    end_count=$(find "$fidelity" -mindepth 3 -maxdepth 3 -type f \
+        -name manifest.json ! -path '*/_shared_synthesis/*' | wc -l)
+    end_signature=$(fidelity_audit_signature)
+    if [[ "$end_count" != "$count" ]] || \
+       [[ "$end_signature" != "$signature" ]]; then
+        mv -f "$audit_output" "$unstable_output"
+        log_event "live fidelity content audit unstable before=$count after=$end_count"
+        return 0
+    fi
+    mv "$audit_output" "$root/label_fidelity/live_audit.current.json"
+    temporary="$marker.tmp.$$"
+    signature_temporary="$signature_marker.tmp.$$"
+    printf '%s\n' "$count" >"$temporary"
+    printf '%s\n' "$signature" >"$signature_temporary"
+    mv "$temporary" "$marker"
+    # Publish the signature last; it commits the exact content state that
+    # produced live_audit.current.json, regardless of pass/fail.
+    mv "$signature_temporary" "$signature_marker"
+    log_event "live fidelity content audit $audit_status flows=$count"
+}
+
+canonical_fidelity_drt_active() {
+    # The canonical shell/time parents retain the exact flow-variant metrics
+    # path while OpenROAD itself is inside a long buffered DRT iteration.
+    # Deferring read-only tensor/content replays here preserves memory for the
+    # unique route; generation and already-running label flows are unaffected.
+    pgrep -f -- 'fidelity_wt_wl_300/5_2_route' >/dev/null 2>&1
+}
+
+canonical_swerv_wl300_recovery_active() {
+    # A deliberately single-configuration recovery runs the ordinary
+    # label_fidelity.sh entry point directly rather than through the corpus
+    # wrapper.  Treat that exact process as its own supervisor from placement
+    # through GRT so this watchdog cannot start a duplicate corpus while the
+    # failed artifact manifest is being replaced atomically.
+    pgrep -f -- "$repo/scripts/label_fidelity.sh swerv $fidelity 1 4" \
+        >/dev/null 2>&1
+}
+
+canonical_fidelity_work_active() {
+    canonical_fidelity_drt_active || canonical_swerv_wl300_recovery_active
+}
+
+rm -f "$done_file"
+log_event "watchdog started pid=$$ poll_seconds=$poll_seconds"
+while true; do
+    if orphan_events=$(cleanup_orphaned_training_flows); then
+        if [[ -n "$orphan_events" ]]; then
+            while IFS= read -r orphan_event; do
+                log_event "training orphan cleanup: $orphan_event"
+            done <<<"$orphan_events"
+        fi
+    else
+        log_event "training orphan cleanup check failed"
+    fi
+    if canonical_fidelity_work_active; then
+        log_event "live content/tensor/fidelity audits deferred while canonical SweRV wt_wl_300 recovery is active"
+    else
+        audit_live_training_content || true
+        # Publish the cheap exact raw-content identity before replaying model
+        # tensors. This lets a newly stable pair set reach both gates in one
+        # watchdog cycle and avoids launching tensors against a stale marker.
+        audit_live_training_tensors_per_circuit || true
+        audit_live_training_tensors || true
+        audit_live_fidelity_content || true
+    fi
+
+    if finalizer_complete; then
+        date -u +%FT%TZ >"$done_file"
+        log_event "strict reproduction completion detected; watchdog exiting"
+        exit 0
+    fi
+
+    if ! generation_complete &&
+       ! process_running "run-training-corpus $training"; then
+        if training_has_failure; then
+            log_event "generation supervisor absent; failure marker prevents restart"
+        else
+            log_event "restarting missing generation supervisor"
+            nohup env PPAPLACE_ROOT="$repo" ARCHIVE_CANDIDATES=1 \
+                ARCHIVE_JOBS=4 DREAMPLACE_JOBS=4 \
+                bash "$repo/scripts/server/run-training-corpus" "$training" \
+                >>"$root/training_generation.log" 2>&1 </dev/null 9>&- &
+        fi
+    fi
+
+    if ! training_labels_complete; then
+        if training_has_failure; then
+            log_event "training-label lanes incomplete; failure marker prevents restart"
+        elif [[ -f "$training_pause_file" ]]; then
+            log_event "training-label lanes intentionally paused marker=$training_pause_file"
+        else
+            start_training_label_lanes || true
+        fi
+    fi
+
+    if ! fidelity_complete &&
+       ! canonical_fidelity_work_active &&
+       ! process_running "run-label-fidelity-corpus $fidelity"; then
+        if fidelity_has_failure; then
+            log_event "fidelity supervisor absent; failed manifest/preflight prevents restart"
+        else
+            log_event "restarting missing fidelity supervisor"
+            nohup env PPAPLACE_ROOT="$repo" MAX_PARALLEL=8 NUM_CORES=4 \
+                bash "$repo/scripts/server/run-label-fidelity-corpus" \
+                "$fidelity" >>"$root/label_fidelity_corrected.log" \
+                2>&1 </dev/null 9>&- &
+        fi
+    fi
+
+    if ! process_running "run-reproduction-finalizer $root"; then
+        if [[ -f "$state_dir/reproduction_finalizer.failed" ]]; then
+            log_event "finalizer absent; failure marker prevents restart"
+        else
+            log_event "restarting missing finalizer"
+            nohup env PPAPLACE_ROOT="$repo" POLL_SECONDS=300 \
+                bash "$repo/scripts/server/run-reproduction-finalizer" "$root" \
+                >>"$root/reproduction_finalizer.log" 2>&1 \
+                </dev/null 9>&- &
+        fi
+    fi
+
+    sleep "$poll_seconds" 9>&-
+done
